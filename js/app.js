@@ -7,6 +7,7 @@ import * as gmail from './gmail.js';
 import { SAMPLE_SMS } from './samples.js';
 import { buildSummary } from './summary.js';
 import { readStatement, matchExisting, statementRowId, FIELDS, FIELD_LABELS } from './statement.js';
+import { resolveAccount, findSame, mergeInto, mergeAccounts, dedupeTxns, sourceGroup } from './ledger.js';
 
 // ---------- state ----------
 const S = {
@@ -68,7 +69,49 @@ async function load() {
   } else S.categories = categories;
   S.lastGmailSync = await db.getMeta('lastGmailSync', 0);
   S.gmailQuery = await db.getMeta('gmailQuery', gmail.DEFAULT_QUERY);
+  if ((await db.getMeta('dataVersion', 1)) < 2) await migrate();
   rebuildIndex();
+}
+
+/**
+ * One-time clean-up (v2): join accounts that are really one (same last 4 digits and bank),
+ * tie loose entries to their account, and fold the duplicates the same payment left when it
+ * came from a statement, Gmail and SMS.
+ */
+async function migrate() {
+  const m = mergeAccounts(S.accounts);
+  S.accounts = m.accounts;
+  const touched = new Set();
+  for (const t of S.txns) {
+    if (t.accountId && m.moved.has(t.accountId)) { t.accountId = m.moved.get(t.accountId); touched.add(t); }
+    if (!t.accountId && (t.last4 || t.bank)) {
+      const r = resolveAccount(S.accounts, { bank: t.bank, last4: t.last4, accountType: t.channel === 'card' ? 'card' : 'bank' });
+      if (r.account && !r.created) { t.accountId = r.account.id; touched.add(t); }
+    }
+  }
+  const d = dedupeTxns(S.txns);
+  S.txns = d.kept;
+  d.changed.forEach((t) => touched.add(t));
+  for (const t of d.removed) touched.delete(t);
+  // Before v2 a statement row matching an existing SMS / e-mail wasn't added; that entry is
+  // inside the statement, so it mustn't be counted again after the closing balance.
+  for (const a of S.accounts) {
+    const st = a.statement;
+    if (!st || !st.from || !st.to) continue;
+    const rows = S.txns.filter((t) => t.accountId === a.id && t.source === 'statement');
+    const importedAt = Math.max(0, ...rows.map((t) => t.createdAt || 0));
+    for (const t of S.txns) {
+      if (t.accountId !== a.id || t.source === 'statement' || t.date < st.from || t.date > st.to) continue;
+      if (importedAt && (t.createdAt || 0) > importedAt) continue;
+      const src = new Set(t.sources || [sourceGroup(t)]); src.add('statement'); t.sources = [...src]; touched.add(t);
+    }
+  }
+  for (const id of m.removed) await db.del('accounts', id);
+  for (const t of d.removed) await db.del('txns', t.id);
+  if (S.accounts.length) await db.putMany('accounts', S.accounts);
+  if (touched.size) await db.putMany('txns', [...touched]);
+  await db.setMeta('dataVersion', 2);
+  if (d.removed.length || m.removed.length) console.info(`Passbook clean-up: ${d.removed.length} duplicate entries folded, ${m.removed.length} accounts joined`);
 }
 
 function rebuildIndex() {
@@ -87,33 +130,27 @@ function indexTxn(t) {
 }
 function findDuplicate(t) {
   const pool = [...(dupIndex.get(dedupeKey(t)) || []), ...(t.ref ? dupIndex.get(`ref:${t.ref}`) || [] : [])];
-  const hit = pool.find((o) => isDuplicate(o, t));
-  if (hit || t.source === 'statement') return hit;
-  // A statement row and the same payment's SMS / e-mail name the payee differently, so match
-  // statement rows on direction, amount, day (±1) and account. Each one stands in only once.
-  return S.txns.find((o) => o.source === 'statement' && !o.linked && o.type === t.type
-    && Math.abs(o.amount - t.amount) < 0.005 && o.date && t.date
-    && Math.abs(Date.parse(o.date) - Date.parse(t.date)) <= 86400000
-    && (!o.last4 || !t.last4 || o.last4 === t.last4 || (o.ref && o.ref === t.ref)));
+  const hit = pool.find((o) => isDuplicate(o, t) && (!o.accountId || !t.accountId || o.accountId === t.accountId));
+  if (hit) return hit;
+  // The same payment from a statement, Gmail and SMS reads differently: match on account,
+  // direction, amount, day (±1) and reference number (ledger.js sameTxn).
+  return findSame(S.txns, t);
 }
 
 // ---------- ingest ----------
+/** The account for a message / statement, by last 4 digits + bank (made if new). */
 function accountFor(p) {
-  if (!p.last4 && !p.bank) return null;
-  const id = `${(p.bank || 'acct').toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${p.last4 || p.accountType}`;
-  let a = acct(id);
-  if (!a) {
-    const kind = p.accountType || 'bank';
-    a = {
-      id, bank: p.bank || '', last4: p.last4 || '', type: kind,
-      name: `${p.bank || (kind === 'card' ? 'Card' : 'Account')}${p.last4 ? ` ••${p.last4}` : kind === 'wallet' ? ' wallet' : ''}`,
-      balance: null, balanceDate: null,
-    };
-    S.accounts.push(a);
-    a._new = true;
+  const r = resolveAccount(S.accounts, p);
+  const a = r.account;
+  if (!a) return null;
+  if (r.created) { S.accounts.push(a); a._new = true; }
+  if (r.fill && p.last4 && !a.last4) {
+    a.last4 = p.last4; a._dirty = true;
+    if (!/••\d{4}/.test(a.name)) a.name = `${a.name} ••${p.last4}`;
   }
+  if (!a.bank && p.bank) { a.bank = p.bank; a._dirty = true; }
   if (p.balance != null && (!a.balanceDate || (p.date || '') >= a.balanceDate)) {
-    a.balance = p.balance; a.balanceDate = p.date; a.balanceKind = p.balanceKind; a._dirty = true;
+    a.balance = p.balance; a.balanceDate = p.date; a.balanceKind = p.balanceKind; a.balanceAt = p.at || null; a._dirty = true;
   }
   return a;
 }
@@ -128,16 +165,19 @@ async function ingest(parsed, source) {
     const t = {
       id: uid(), date: p.date || today(), type: p.type, amount: Math.round(p.amount * 100) / 100,
       merchant: p.merchant || '', last4: p.last4 || '', bank: p.bank || '', channel: p.channel || '',
-      ref: p.ref || '', balance: p.balance ?? null, note: p.note || '',
+      ref: p.ref || '', balance: p.balance ?? null, balanceKind: p.balanceKind || null, note: p.note || '',
       raw: (p.raw || '').slice(0, 600), source: p.source || source, sourceId: p.sourceId || '', createdAt: Date.now(),
+      // when it happened, as near as we know: the e-mail's time, or now for an SMS just in
+      at: p.at || (/^(shortcut|paste|sms)$/.test(p.source || source) && (p.date || today()) === today() ? Date.now() : null),
     };
-    const dup = findDuplicate(t);
-    if (dup) {
-      if (dup.source === 'statement' && !dup.linked) { dup.linked = true; linked.push(dup); }
-      dupes++; continue;
-    }
     const a = p.accountId ? acct(p.accountId) : accountFor({ ...p, date: t.date });
     t.accountId = a ? a.id : '';
+    const dup = findDuplicate(t);
+    if (dup) {
+      mergeInto(dup, t);
+      if (!linked.includes(dup)) linked.push(dup);
+      dupes++; continue;
+    }
     t.category = p.category || categorize(t, S.rules);
     S.txns.push(t);
     indexTxn(t);
@@ -304,7 +344,8 @@ function positionBlock(sm) {
   return `<section class="balance-line position" aria-label="Where you stand" data-testid="position">
     <p class="bl-label">Balance now</p>
     ${known ? `<p class="bl-amount plain ${p.balance < 0 ? 'neg' : ''}">${signed(p.balance)}</p>
-      <p class="small muted">${p.accounts === 1 ? 'In your bank account' : `Across ${p.accounts} bank accounts`}${p.asOf ? `, as of ${esc(fmtDay(p.asOf))}` : ''}</p>`
+      <p class="small muted">${p.accounts === 1 ? 'In your bank account' : `Across ${p.accounts} bank accounts`}</p>
+      ${p.banks.map(balanceWorking).join('')}`
       : `<p class="bl-unknown">Not known yet</p><p class="small muted">Import a bank statement, or let a bank SMS or e-mail that shows your balance come in.</p>`}
   </section>
   <section class="block dues" data-testid="dues">
@@ -315,6 +356,19 @@ function positionBlock(sm) {
       ${p.restDaily > 0 ? `<div class="after-daily ${p.afterDaily < 0 ? 'neg' : ''}"><dt>After usual daily spending<span class="ml-sub">about ${moneyRound(p.restDaily)} more this month</span></dt><dd class="num">≈ ${signed(p.afterDaily)}</dd></div>` : ''}
     </dl>` : ''}
   </section>`;
+}
+
+/** How one account's balance now was worked out; tap to see the later entries. */
+function balanceWorking(b) {
+  const a = b.anchor;
+  const from = a.kind === 'statement' ? `statement of ${fmtDay(a.date)}`
+    : a.kind === 'alert' ? `${a.source === 'gmail' ? 'e-mail' : 'SMS'} balance on ${fmtDay(a.date)}` : `balance seen on ${fmtDay(a.date)}`;
+  const n = b.later.length;
+  const line = `from ${from} (${moneyRound(a.amount)}) + ${n} later transaction${n === 1 ? '' : 's'}`;
+  return `<details class="bl-how" data-testid="bl-how" data-acct="${esc(b.account.id)}">
+    <summary><span class="bl-acct">${esc(b.account.name)}</span> <span class="num">${signed(b.balance)}</span><span class="bl-from">${esc(line)}</span></summary>
+    ${n ? ledger(b.later.slice().reverse(), { grouped: false }) : '<p class="small muted">Nothing since then.</p>'}
+  </details>`;
 }
 
 const monthShort = (m) => new Date(`${m}-01T00:00:00`).toLocaleDateString('en-IN', { month: 'long' });
@@ -730,11 +784,21 @@ function mapSheet(headerIndex) {
     </form>`);
 }
 
+const idsOf = (t) => [t.sourceId, ...(t.sourceIds || [])].filter(Boolean);
+
 function statementPlan(r, last4) {
-  const have = new Set(S.txns.map((t) => t.sourceId).filter(Boolean));
-  const skip = matchExisting(r.txns, S.txns, last4);
-  const fresh = r.txns.filter((t, i) => !skip.has(i) && !have.has(statementRowId(t, last4)));
-  return { fresh, already: r.txns.length - fresh.length };
+  const have = new Set(S.txns.flatMap(idsOf));
+  const skip = matchExisting(r.txns, S.txns.filter((t) => !(t.sources || []).includes('statement')), last4);
+  const repeat = r.txns.filter((t) => have.has(statementRowId(t, last4)));
+  const fresh = r.txns.filter((t) => !have.has(statementRowId(t, last4)));
+  const matched = r.txns.filter((t, i) => skip.has(i) && !repeat.includes(t)).length;
+  return { fresh, repeat: repeat.length, matched, newCount: fresh.length - matched, already: repeat.length + matched };
+}
+
+/** Bank accounts a statement could belong to, the likely one first. */
+function statementAccountChoice(r, last4) {
+  const res = resolveAccount(S.accounts, { bank: r.bank, last4, accountType: r.accountType || 'bank', statement: true });
+  return res.account && !res.created ? res.account.id : '';
 }
 
 function previewStatement(r) {
@@ -742,6 +806,8 @@ function previewStatement(r) {
   const plan = statementPlan(r, r.last4);
   const name = `${r.bank || 'Bank account'}${r.last4 ? ` ••${r.last4}` : ''}`;
   const list = plan.fresh.slice(0, 8).map((t) => `<li><span>${esc(fmtShort(t.date))} · ${esc(t.merchant || t.narration.slice(0, 30))}</span><b class="${t.type}">${t.type === 'credit' ? '+' : '−'}${esc(money(t.amount))}</b></li>`).join('');
+  const guess = statementAccountChoice(r, r.last4);
+  const banks = S.accounts.filter((a) => a.type !== 'card');
   openSheet(`<h2 class="sheet-title">${esc(name)}</h2>
     <form id="stmt-import-form" data-testid="stmt-preview">
       <p class="muted">${esc(fmtShort(r.from))} to ${esc(fmtShort(r.to))}</p>
@@ -751,43 +817,72 @@ function previewStatement(r) {
         <dt>Money out</dt><dd>${esc(money(r.debits))}</dd>
         <dt>Money in</dt><dd>${esc(money(r.credits))}</dd>
       </dl>
-      <p data-testid="stmt-counts"><b>${plan.fresh.length}</b> new transaction${plan.fresh.length === 1 ? '' : 's'}${plan.already ? `; ${plan.already} already in Passbook (from Gmail, SMS or an earlier import) will be skipped` : ''}.</p>
+      <p data-testid="stmt-counts"><b>${plan.newCount}</b> new transaction${plan.newCount === 1 ? '' : 's'}${plan.already ? `; ${plan.already} already in Passbook (from Gmail, SMS or an earlier import) won’t be counted twice` : ''}.</p>
+      ${banks.length ? `<label for="stmt-acct" class="small muted">Account</label><select id="stmt-acct" name="acct" data-testid="stmt-acct">
+        ${banks.map((a) => `<option value="${esc(a.id)}" ${a.id === guess ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
+        <option value="" ${guess ? '' : 'selected'}>A new account</option></select>` : ''}
       ${r.last4 ? '' : `<label for="stmt-last4" class="small muted">Last 4 digits of the account number (helps match SMS and e-mails)</label><input id="stmt-last4" name="last4" inputmode="numeric" maxlength="4" pattern="\\d{4}">`}
       <ul class="mini-list">${list}</ul>${plan.fresh.length > 8 ? `<p class="small muted">and ${plan.fresh.length - 8} more</p>` : ''}
       <div class="row-btns"><button class="btn primary" type="submit" ${plan.fresh.length || r.closing != null ? '' : 'disabled'}>Import</button><button class="btn" type="button" data-action="stmt-map">Columns look wrong?</button></div>
     </form>`);
 }
 
-async function importStatement(last4in) {
-  const r = STMT.result;
-  const last4 = /^\d{4}$/.test(last4in || '') ? last4in : r.last4;
-  const { fresh, already } = statementPlan(r, last4);
-  const a = accountFor({ bank: r.bank, last4, accountType: 'bank' });
-  if (a) {
-    if (r.closing != null && (!a.balanceDate || r.to >= a.balanceDate)) {
-      a.balance = r.closing; a.balanceDate = r.to; a.balanceKind = 'balance'; a._dirty = true;
-    }
-    a.statement = { from: r.from, to: r.to, opening: r.opening, closing: r.closing }; a._dirty = true;
+/**
+ * Save a read statement: its rows (each SMS / e-mail entry for the same payment is folded
+ * into the statement row), and its closing balance and dates on the account, which "Balance
+ * now" starts from. opts: { last4, accountId }. Returns { added, merged, already, account }.
+ */
+async function applyStatement(r, opts = {}) {
+  const last4 = /^\d{4}$/.test(opts.last4 || '') ? opts.last4 : r.last4;
+  const plan = statementPlan(r, last4);
+  let a = opts.accountId ? acct(opts.accountId) : null;
+  if (!a && opts.accountId !== '') {
+    const res = resolveAccount(S.accounts, { bank: r.bank, last4, accountType: r.accountType || 'bank', statement: true });
+    if (res.account && !res.created) a = res.account;
   }
-  const out = fresh.map((x) => {
+  if (!a) a = accountFor({ bank: r.bank, last4, accountType: r.accountType || 'bank', statement: true });
+  if (a && last4 && !a.last4) { a.last4 = last4; if (!/••\d{4}/.test(a.name)) a.name = `${a.name} ••${last4}`; }
+  if (a && !a.bank && r.bank) a.bank = r.bank;
+  if (a && a.type !== 'card') {
+    if (r.closing != null && (!a.balanceDate || r.to >= a.balanceDate)) {
+      a.balance = r.closing; a.balanceDate = r.to; a.balanceKind = 'balance';
+    }
+    if (!a.statement || r.to >= (a.statement.to || '')) a.statement = { from: r.from, to: r.to, opening: r.opening, closing: r.closing, importedAt: Date.now() };
+  }
+  const out = plan.fresh.map((x) => {
     const t = {
       id: uid(), date: x.date, type: x.type, amount: Math.round(x.amount * 100) / 100, merchant: x.merchant || '',
-      last4: last4 || '', bank: r.bank || '', channel: '', ref: x.ref || '', balance: x.balance ?? null, note: '',
-      raw: x.narration.slice(0, 600), source: 'statement', sourceId: statementRowId(x, last4), createdAt: Date.now(),
+      last4: last4 || '', bank: r.bank || '', channel: r.accountType === 'card' ? 'card' : '', ref: x.ref || '', balance: x.balance ?? null, note: '',
+      raw: x.narration.slice(0, 600), source: 'statement', sources: ['statement'], sourceId: statementRowId(x, last4), createdAt: Date.now(),
       accountId: a ? a.id : '',
     };
     t.category = categorize(t, S.rules);
     return t;
   });
-  for (const t of out) { S.txns.push(t); indexTxn(t); }
-  const touched = S.accounts.filter((x) => x._new || x._dirty);
-  touched.forEach((x) => { delete x._new; delete x._dirty; });
-  if (touched.length) await db.putMany('accounts', touched);
-  if (out.length) await db.putMany('txns', out);
+  // fold the SMS / e-mail copies of these payments into the statement rows
+  const gone = []; const changed = [];
+  const others = S.txns.filter((t) => !(t.sources || [sourceGroup(t)]).includes('statement'));
+  for (const t of out) {
+    const hit = others.find((o) => !gone.includes(o) && findSame([o], t));
+    if (hit) { mergeInto(t, hit); if (hit.userEdited || hit.category !== 'other') t.category = hit.category; gone.push(hit); }
+  }
+  // re-imported rows already here: nothing to add
+  S.txns = S.txns.filter((t) => !gone.includes(t)).concat(out);
+  rebuildIndex();
+  if (a) await db.put('accounts', a);
+  for (const t of gone) await db.del('txns', t.id);
+  if (out.length || changed.length) await db.putMany('txns', out.concat(changed));
+  return { added: out.length - gone.length, merged: gone.length, already: plan.repeat, account: a };
+}
+
+async function importStatement(v) {
+  const r = STMT.result;
+  const res = await applyStatement(r, { last4: v.last4, accountId: v.acct });
   STMT = null;
   closeSheet();
   S.view = 'home'; S.month = r.to.slice(0, 7);
-  toast(`Added ${out.length} from the statement${already ? ` (${already} were already here)` : ''}${r.closing != null ? `. Balance ${money(r.closing)}` : ''}`);
+  const already = res.merged + res.already;
+  toast(`Added ${res.added} from the statement${already ? ` (${already} were already here)` : ''}${r.closing != null ? `. Balance ${money(r.closing)}` : ''}`);
   render();
 }
 
@@ -832,7 +927,8 @@ async function gmailSync() {
   try {
     const started = Math.floor(Date.now() / 1000);
     btn('Searching…');
-    const skip = new Set(S.txns.filter((t) => t.source === 'gmail' && t.sourceId).map((t) => t.sourceId));
+    const skip = new Set(S.txns.flatMap((t) => [t.sourceId, ...(t.sourceIds || [])]).filter((x) => x && !/^stmt:/.test(x)));
+    for (const g of await db.getMeta('gmailStatements', [])) if (g.status === 'ok') skip.add(g.id);
     const r = await gmail.fetchAlerts({
       query: S.gmailQuery,
       afterEpoch: S.lastGmailSync ? S.lastGmailSync - 86400 : 0,
@@ -1008,7 +1104,7 @@ async function onSubmit(e) {
     previewStatement(r);
     return;
   }
-  if (f.id === 'stmt-import-form') { await importStatement(v.last4); return; }
+  if (f.id === 'stmt-import-form') { await importStatement(v); return; }
   if (f.id === 'edit-form' || f.id === 'add-manual') {
     const amount = Math.abs(parseFloat(String(v.amount).replace(/,/g, '')));
     if (!(amount > 0)) { toast('Enter an amount'); return; }
@@ -1017,7 +1113,7 @@ async function onSubmit(e) {
       closeSheet(); toast('Saved'); render(); return;
     }
     const t = S.txns.find((x) => x.id === f.dataset.id);
-    Object.assign(t, { type: v.type, amount, merchant: v.merchant.trim(), date: v.date, category: v.category, accountId: v.accountId, note: v.note });
+    Object.assign(t, { type: v.type, amount, merchant: v.merchant.trim(), date: v.date, category: v.category, accountId: v.accountId, note: v.note, userEdited: true });
     await db.put('txns', t);
     if (v.always && t.merchant) {
       const match = t.merchant.toLowerCase();

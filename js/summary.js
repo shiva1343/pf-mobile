@@ -3,6 +3,8 @@
 // Cash view: card spends are paid when the card bill is due, so "Daily spend" in the month
 // ledger counts only bank / UPI / cash spends, and cards show up as "Card bills".
 
+import { balancesNow } from './ledger.js';
+
 const DAY = 86400000;
 const ym = (iso) => (iso || '').slice(0, 7);
 function shift(m, n) {
@@ -209,9 +211,10 @@ export function buildSummary(data, m, today = null) {
  */
 function cashPosition(data, m, cur, cards, avgDaily, today) {
   const now = today || new Date().toISOString().slice(0, 10);
-  const banks = (data.accounts || []).filter((a) => a.type !== 'card' && a.balance != null && a.balanceKind !== 'limit');
-  const balance = banks.length ? r2(banks.reduce((s, a) => s + Number(a.balance || 0), 0)) : null;
-  const asOf = banks.map((a) => a.balanceDate).filter(Boolean).sort()[0] || null;
+  // per account: newest known balance (statement closing or a later "Avl bal") + entries after it
+  const banks = balancesNow(data.accounts || [], data.txns || []);
+  const balance = banks.length ? r2(banks.reduce((s, b) => s + b.balance, 0)) : null;
+  const asOf = banks.map((b) => b.anchor.date).filter(Boolean).sort()[0] || null;
   const dues = [];
   for (const i of cur.reg.items) if (i.status === 'due') dues.push({ name: i.name, amount: i.amount, dueDate: i.dueDate, kind: 'regular', category: i.category });
   const end = `${m}-${String(lastDay(m)).padStart(2, '0')}`;
@@ -231,7 +234,7 @@ function cashPosition(data, m, cur, cards, avgDaily, today) {
   const pace = avgDaily ? avgDaily / dim : (elapsed ? cur.dailyCash / elapsed : 0);
   const restDaily = r2(pace * daysLeft);
   return {
-    balance, asOf, accounts: banks.length, dues, pending,
+    balance, asOf, accounts: banks.length, banks, dues, pending,
     afterDues: balance == null ? null : r2(balance - pending),
     restDaily, afterDaily: balance == null ? null : r2(balance - pending - restDaily),
   };

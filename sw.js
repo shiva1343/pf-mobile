@@ -1,11 +1,11 @@
 // Offline support: the app shell is cached; nothing else is ever cached or sent.
-const VERSION = 'pf-v7';
+const VERSION = 'pf-v8';
 // GitHub Pages sends Cache-Control: max-age=600, so every network fetch here skips the
 // browser's HTTP cache; otherwise a stale config.js or shell file can stick around.
 const fresh = (req) => fetch(req, { cache: 'no-store' });
 const SHELL = [
   './', 'index.html', 'styles.css', 'manifest.webmanifest',
-  'js/app.js', 'js/db.js', 'js/parser.js', 'js/categories.js', 'js/csv.js', 'js/gmail.js', 'js/samples.js', 'js/statement.js', 'js/stmtfile.js', 'js/summary.js',
+  'js/app.js', 'js/db.js', 'js/parser.js', 'js/categories.js', 'js/csv.js', 'js/gmail.js', 'js/samples.js', 'js/statement.js', 'js/stmtfile.js', 'js/summary.js', 'js/ledger.js', 'js/pwhints.js', 'js/gmailstmt.js',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
 ];
 

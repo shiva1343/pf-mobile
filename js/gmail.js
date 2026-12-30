@@ -166,7 +166,7 @@ export async function fetchAlerts({ query = DEFAULT_QUERY, afterEpoch = 0, max =
         const from = header(msg.payload, 'from');
         if (onStart) onStart({ id, from, subject, done: res.scanned, total: res.total });
         const r = parseEmail({ subject, from, body: bodyOf(msg.payload), date });
-        if (r.txn) pending.txns.push({ ...r.txn, source: 'gmail', sourceId: id });
+        if (r.txn) pending.txns.push({ ...r.txn, source: 'gmail', sourceId: id, at: Number(msg.internalDate) || null });
         if (r.statement) pending.statements.push({ ...r.statement, sourceId: id, date });
       } catch (e) {
         if (!token) throw e; // signed out: stop everything

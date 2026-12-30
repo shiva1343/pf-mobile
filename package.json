@@ -3,8 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/parser.test.mjs tests/shortcut.test.mjs tests/gmail.test.mjs tests/statement.test.mjs tests/summary.test.mjs",
-    "smoke": "node tests/smoke.mjs && node tests/sw-cache.mjs && node tests/gmail-ui.mjs && node tests/statement-ui.mjs && node tests/summary-ui.mjs",
+    "test": "node --test tests/parser.test.mjs tests/shortcut.test.mjs tests/gmail.test.mjs tests/statement.test.mjs tests/summary.test.mjs tests/ledger.test.mjs",
+    "smoke": "node tests/smoke.mjs && node tests/sw-cache.mjs && node tests/gmail-ui.mjs && node tests/statement-ui.mjs && node tests/summary-ui.mjs && node tests/balance-ui.mjs",
     "serve": "python3 -m http.server 8787"
   },
   "devDependencies": {

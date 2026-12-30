@@ -51,7 +51,7 @@ await step('loads and shows empty state', async () => {
 await step('service worker registers and caches shell', async () => {
   await page.waitForFunction(() => navigator.serviceWorker.controller || navigator.serviceWorker.ready, null, { timeout: 5000 });
   const keys = await page.evaluate(async () => { await navigator.serviceWorker.ready; return caches.keys(); });
-  expect(keys.includes('pf-v7'), `cache missing: ${keys}`);
+  expect(keys.includes('pf-v8'), `cache missing: ${keys}`);
 });
 
 await step('manifest is valid', async () => {

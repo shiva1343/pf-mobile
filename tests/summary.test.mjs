@@ -104,7 +104,8 @@ test('position: balance now, dues left this month (overdue marked), left after, 
   d.accounts.push({ id: 'card-limit', type: 'card', last4: '9999', balance: 90000, balanceKind: 'limit' });
   d.txns = d.txns.filter((t) => t.category !== 'transfer'); // card bill (due 8 Dec) not paid
   const p = buildSummary(d, '2024-12', '2024-12-10').position;
-  assert.equal(p.balance, 35000);
+  // 30000 seen on 8 Dec, then Swiggy 900 (14th) and petrol 1100 (20th) on that account; SBI 5000
+  assert.equal(p.balance, 33000);
   assert.equal(p.accounts, 2);
   assert.equal(p.asOf, '2024-12-07');
   const names = p.dues.map((x) => x.name);
@@ -113,7 +114,7 @@ test('position: balance now, dues left this month (overdue marked), left after, 
   assert.equal(cardDue.amount, 9000);
   assert.equal(cardDue.overdue, true);
   assert.equal(p.dues.find((x) => x.name === 'Post office RD').overdue, false);
-  assert.equal(p.afterDues, Math.round((35000 - p.pending) * 100) / 100);
+  assert.equal(p.afterDues, Math.round((33000 - p.pending) * 100) / 100);
   assert.ok(p.restDaily > 0 && p.afterDaily < p.afterDues);
 });
 
