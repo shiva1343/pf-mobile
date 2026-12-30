@@ -5,6 +5,7 @@ import { DEFAULT_CATEGORIES, categorize } from './categories.js';
 import { toCSV, parseCSV } from './csv.js';
 import * as gmail from './gmail.js';
 import { SAMPLE_SMS } from './samples.js';
+import { readStatement, matchExisting, statementRowId, FIELDS, FIELD_LABELS } from './statement.js';
 
 // ---------- state ----------
 const S = {
@@ -85,7 +86,14 @@ function indexTxn(t) {
 }
 function findDuplicate(t) {
   const pool = [...(dupIndex.get(dedupeKey(t)) || []), ...(t.ref ? dupIndex.get(`ref:${t.ref}`) || [] : [])];
-  return pool.find((o) => isDuplicate(o, t));
+  const hit = pool.find((o) => isDuplicate(o, t));
+  if (hit || t.source === 'statement') return hit;
+  // A statement row and the same payment's SMS / e-mail name the payee differently, so match
+  // statement rows on direction, amount, day (±1) and account. Each one stands in only once.
+  return S.txns.find((o) => o.source === 'statement' && !o.linked && o.type === t.type
+    && Math.abs(o.amount - t.amount) < 0.005 && o.date && t.date
+    && Math.abs(Date.parse(o.date) - Date.parse(t.date)) <= 86400000
+    && (!o.last4 || !t.last4 || o.last4 === t.last4 || (o.ref && o.ref === t.ref)));
 }
 
 // ---------- ingest ----------
@@ -112,6 +120,7 @@ function accountFor(p) {
 /** Add parsed transactions. Returns {added, dupes}. */
 async function ingest(parsed, source) {
   const fresh = [];
+  const linked = [];
   let dupes = 0;
   for (const p of parsed) {
     if (!p || !p.amount) continue;
@@ -121,7 +130,11 @@ async function ingest(parsed, source) {
       ref: p.ref || '', balance: p.balance ?? null, note: p.note || '',
       raw: (p.raw || '').slice(0, 600), source: p.source || source, sourceId: p.sourceId || '', createdAt: Date.now(),
     };
-    if (findDuplicate(t)) { dupes++; continue; }
+    const dup = findDuplicate(t);
+    if (dup) {
+      if (dup.source === 'statement' && !dup.linked) { dup.linked = true; linked.push(dup); }
+      dupes++; continue;
+    }
     const a = p.accountId ? acct(p.accountId) : accountFor({ ...p, date: t.date });
     t.accountId = a ? a.id : '';
     t.category = p.category || categorize(t, S.rules);
@@ -132,7 +145,7 @@ async function ingest(parsed, source) {
   const touched = S.accounts.filter((a) => a._new || a._dirty);
   touched.forEach((a) => { delete a._new; delete a._dirty; });
   if (touched.length) await db.putMany('accounts', touched);
-  if (fresh.length) await db.putMany('txns', fresh);
+  if (fresh.length || linked.length) await db.putMany('txns', fresh.concat(linked));
   return { added: fresh.length, dupes, txns: fresh };
 }
 
@@ -227,16 +240,26 @@ function monthBar() {
 }
 
 function emptyState() {
-  return `<section class="empty">
-    <h2>Your passbook is empty</h2>
-    <p>Bring in transactions from your bank messages. Everything stays on this phone.</p>
+  return `<section class="empty" data-testid="get-started">
+    <h2>Get your last month</h2>
+    <p>Two steps bring in your recent spending and balances. Everything stays on this phone.</p>
+    <ol class="steps start-steps">
+      <li><b>Connect Gmail.</b> Reads your bank alert e-mails from the last 90 days.
+        <button class="btn primary" data-action="go" data-view="more" data-anchor="gmail">Connect Gmail</button></li>
+      <li><b>Import a statement</b> for banks that don’t e-mail you. Download last month’s statement (PDF, Excel or CSV) in the bank’s app, then pick it.
+        ${stmtPicker('Import statement')}</li>
+    </ol>
     <div class="stack">
-      <button class="btn primary" data-action="go" data-view="more" data-anchor="gmail">Connect Gmail</button>
-      <button class="btn" data-action="go" data-view="more" data-anchor="shortcut">Set up the SMS Shortcut</button>
+      <button class="btn" data-action="go" data-view="more" data-anchor="shortcut">Set up the SMS Shortcut (new SMS)</button>
       <button class="btn" data-action="open-add">Paste bank SMS</button>
       <button class="btn ghost" data-action="load-samples">Try it with sample data</button>
     </div>
   </section>`;
+}
+
+const STMT_ACCEPT = '.pdf,.csv,.xls,.xlsx,application/pdf,text/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+function stmtPicker(label, cls = 'btn') {
+  return `<label class="${cls} file">${esc(label)}<input type="file" class="stmt-file" data-testid="stmt-file" accept="${STMT_ACCEPT}"></label>`;
 }
 
 function viewHome() {
@@ -439,6 +462,13 @@ function viewMore() {
       : '<p class="muted">When you change a category you can tick “Always for this merchant” to make a rule.</p>'}
   </section>
 
+  <section class="block" id="statement">
+    <h2 class="block-title">Bank statement</h2>
+    <p class="muted">For past months, or banks that don’t e-mail every payment. Download a statement in your bank’s app or netbanking (PDF, Excel or CSV), save it to Files, then pick it here. It’s read on this phone only.</p>
+    ${stmtPicker('Import statement', 'btn primary')}
+    <p class="small muted">Password-protected PDF? Passbook asks for the password (your bank’s e-mail says what it is) and doesn’t keep it.</p>
+  </section>
+
   <section class="block">
     <h2 class="block-title">Backup</h2>
     <p class="muted">Your data is only on this phone. Save a backup to Files now and then.</p>
@@ -556,6 +586,132 @@ function acctSheet(id) {
     </form>`);
 }
 
+// ---------- bank statement import ----------
+let STMT = null; // { file, rows, result } while a statement is being imported; the password is never kept
+
+const fmtShort = (iso) => new Date(`${iso}T00:00:00`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+
+async function startStatement(file, password) {
+  STMT = { file };
+  openSheet(`<h2 class="sheet-title">Reading statement…</h2><p class="muted">${esc(file.name)}</p>`);
+  let rows;
+  try {
+    const m = await import('./stmtfile.js');
+    rows = await m.fileToRows(file, password);
+  } catch (e) {
+    if (e && e.name === 'NeedPassword') { passwordSheet(e.wrong); return; }
+    openSheet(`<h2 class="sheet-title">Couldn’t read that file</h2><p>${esc(e && e.message ? e.message : 'Unknown error')}</p>
+      <p class="small muted">Statements in PDF (with text), Excel (.xls, .xlsx) or CSV work.</p>
+      <div class="row-btns"><button class="btn" data-action="close-sheet">Close</button></div>`);
+    return;
+  }
+  STMT.rows = rows;
+  const r = readStatement(rows, { fileName: file.name });
+  if (!r.ok) { mapSheet(); return; }
+  previewStatement(r);
+}
+
+function passwordSheet(wrong) {
+  openSheet(`<h2 class="sheet-title">PDF password</h2>
+    <form id="stmt-pw-form" autocomplete="off">
+      <p class="muted">This statement is locked. Your bank’s e-mail says what the password is (often part of your name and date of birth, or your customer ID).</p>
+      ${wrong ? '<p class="warn-text" role="alert">That password didn’t work. Try again.</p>' : ''}
+      <label for="stmt-pw" class="small muted">Password (used once, not saved)</label>
+      <input id="stmt-pw" name="pw" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+      <div class="row-btns"><button class="btn primary" type="submit">Open</button><button class="btn" type="button" data-action="close-sheet">Cancel</button></div>
+    </form>`, () => { const i = $('#stmt-pw'); i && i.focus(); });
+}
+
+const colName = (i) => (i < 26 ? String.fromCharCode(65 + i) : `C${i + 1}`);
+const cellText = (v) => (v instanceof Date ? localISO(v) : String(v ?? '').trim());
+
+/** Let the user say which column is which, when the headers weren't recognised. */
+function mapSheet(headerIndex) {
+  const rows = STMT.rows || [];
+  const cands = [];
+  for (let i = 0; i < Math.min(rows.length, 60); i++) if ((rows[i] || []).filter((c) => cellText(c)).length >= 3) cands.push(i);
+  if (!cands.length) {
+    openSheet(`<h2 class="sheet-title">No table found</h2><p>Passbook couldn’t find a table of transactions in this file. Try the Excel or CSV download instead.</p><div class="row-btns"><button class="btn" data-action="close-sheet">Close</button></div>`);
+    return;
+  }
+  const h = headerIndex ?? cands[0];
+  const head = rows[h] || [];
+  const width = Math.max(...rows.slice(h, h + 20).map((r) => (r || []).length));
+  const opts = (sel) => `<option value="">—</option>${Array.from({ length: width }, (_, i) => `<option value="${i}" ${sel === i ? 'selected' : ''}>${esc(colName(i))}: ${esc(cellText(head[i]).slice(0, 24) || '(blank)')}</option>`).join('')}`;
+  const sample = rows.slice(h + 1, h + 4).map((r) => `<tr>${Array.from({ length: width }, (_, i) => `<td>${esc(cellText((r || [])[i]).slice(0, 18))}</td>`).join('')}</tr>`).join('');
+  const fields = ['date', 'narration', 'debit', 'credit', 'amount', 'drcr', 'balance'];
+  openSheet(`<h2 class="sheet-title">Which column is which?</h2>
+    <form id="stmt-map-form" data-h="${h}">
+      <p class="muted">Passbook didn’t recognise this bank’s layout. Pick the header row, then the columns. Use Withdrawal and Deposit, or one Amount column.</p>
+      <label for="stmt-hdr" class="small muted">Header row</label>
+      <select id="stmt-hdr">${cands.map((i) => `<option value="${i}" ${i === h ? 'selected' : ''}>Row ${i + 1}: ${esc((rows[i] || []).map(cellText).filter(Boolean).join(' | ').slice(0, 50))}</option>`).join('')}</select>
+      <div class="table-scroll"><table class="mini"><tr>${Array.from({ length: width }, (_, i) => `<th>${esc(colName(i))}</th>`).join('')}</tr>${sample}</table></div>
+      ${fields.map((f) => `<label class="small muted" for="map-${f}">${esc(FIELD_LABELS[f])}</label><select id="map-${f}" name="${f}">${opts(null)}</select>`).join('')}
+      <div class="row-btns"><button class="btn primary" type="submit">Continue</button><button class="btn" type="button" data-action="close-sheet">Cancel</button></div>
+    </form>`);
+}
+
+function statementPlan(r, last4) {
+  const have = new Set(S.txns.map((t) => t.sourceId).filter(Boolean));
+  const skip = matchExisting(r.txns, S.txns, last4);
+  const fresh = r.txns.filter((t, i) => !skip.has(i) && !have.has(statementRowId(t, last4)));
+  return { fresh, already: r.txns.length - fresh.length };
+}
+
+function previewStatement(r) {
+  STMT.result = r;
+  const plan = statementPlan(r, r.last4);
+  const name = `${r.bank || 'Bank account'}${r.last4 ? ` ••${r.last4}` : ''}`;
+  const list = plan.fresh.slice(0, 8).map((t) => `<li><span>${esc(fmtShort(t.date))} · ${esc(t.merchant || t.narration.slice(0, 30))}</span><b class="${t.type}">${t.type === 'credit' ? '+' : '−'}${esc(money(t.amount))}</b></li>`).join('');
+  openSheet(`<h2 class="sheet-title">${esc(name)}</h2>
+    <form id="stmt-import-form" data-testid="stmt-preview">
+      <p class="muted">${esc(fmtShort(r.from))} to ${esc(fmtShort(r.to))}</p>
+      <dl class="kv">
+        ${r.opening != null ? `<dt>Opening balance</dt><dd>${esc(money(r.opening))}</dd>` : ''}
+        ${r.closing != null ? `<dt>Closing balance</dt><dd>${esc(money(r.closing))}</dd>` : ''}
+        <dt>Money out</dt><dd>${esc(money(r.debits))}</dd>
+        <dt>Money in</dt><dd>${esc(money(r.credits))}</dd>
+      </dl>
+      <p data-testid="stmt-counts"><b>${plan.fresh.length}</b> new transaction${plan.fresh.length === 1 ? '' : 's'}${plan.already ? `; ${plan.already} already in Passbook (from Gmail, SMS or an earlier import) will be skipped` : ''}.</p>
+      ${r.last4 ? '' : `<label for="stmt-last4" class="small muted">Last 4 digits of the account number (helps match SMS and e-mails)</label><input id="stmt-last4" name="last4" inputmode="numeric" maxlength="4" pattern="\\d{4}">`}
+      <ul class="mini-list">${list}</ul>${plan.fresh.length > 8 ? `<p class="small muted">and ${plan.fresh.length - 8} more</p>` : ''}
+      <div class="row-btns"><button class="btn primary" type="submit" ${plan.fresh.length || r.closing != null ? '' : 'disabled'}>Import</button><button class="btn" type="button" data-action="stmt-map">Columns look wrong?</button></div>
+    </form>`);
+}
+
+async function importStatement(last4in) {
+  const r = STMT.result;
+  const last4 = /^\d{4}$/.test(last4in || '') ? last4in : r.last4;
+  const { fresh, already } = statementPlan(r, last4);
+  const a = accountFor({ bank: r.bank, last4, accountType: 'bank' });
+  if (a) {
+    if (r.closing != null && (!a.balanceDate || r.to >= a.balanceDate)) {
+      a.balance = r.closing; a.balanceDate = r.to; a.balanceKind = 'balance'; a._dirty = true;
+    }
+    a.statement = { from: r.from, to: r.to, opening: r.opening, closing: r.closing }; a._dirty = true;
+  }
+  const out = fresh.map((x) => {
+    const t = {
+      id: uid(), date: x.date, type: x.type, amount: Math.round(x.amount * 100) / 100, merchant: x.merchant || '',
+      last4: last4 || '', bank: r.bank || '', channel: '', ref: x.ref || '', balance: x.balance ?? null, note: '',
+      raw: x.narration.slice(0, 600), source: 'statement', sourceId: statementRowId(x, last4), createdAt: Date.now(),
+      accountId: a ? a.id : '',
+    };
+    t.category = categorize(t, S.rules);
+    return t;
+  });
+  for (const t of out) { S.txns.push(t); indexTxn(t); }
+  const touched = S.accounts.filter((x) => x._new || x._dirty);
+  touched.forEach((x) => { delete x._new; delete x._dirty; });
+  if (touched.length) await db.putMany('accounts', touched);
+  if (out.length) await db.putMany('txns', out);
+  STMT = null;
+  closeSheet();
+  S.view = 'home'; S.month = r.to.slice(0, 7);
+  toast(`Added ${out.length} from the statement${already ? ` (${already} were already here)` : ''}${r.closing != null ? `. Balance ${money(r.closing)}` : ''}`);
+  render();
+}
+
 // ---------- actions ----------
 function toast(msg) {
   const t = $('#toast');
@@ -657,6 +813,8 @@ async function importFile(file) {
 }
 
 const actions = {
+  'close-sheet': () => { STMT = null; closeSheet(); },
+  'stmt-map': () => mapSheet(STMT.result ? STMT.result.headerIndex : undefined),
   go: (el) => {
     S.view = el.dataset.view; render(); window.scrollTo(0, 0);
     if (el.dataset.anchor) requestAnimationFrame(() => { const a = document.getElementById(el.dataset.anchor); a && a.scrollIntoView(); });
@@ -757,6 +915,21 @@ async function onSubmit(e) {
   const f = e.target;
   e.preventDefault();
   const v = Object.fromEntries(new FormData(f).entries());
+  if (f.id === 'stmt-pw-form') {
+    const pw = v.pw; f.reset(); // don't leave it in the form
+    await startStatement(STMT.file, pw);
+    return;
+  }
+  if (f.id === 'stmt-map-form') {
+    const map = {};
+    for (const k of FIELDS) if (v[k] !== undefined && v[k] !== '') map[k] = Number(v[k]);
+    if (map.date == null || (map.amount == null && map.debit == null && map.credit == null)) { toast('Pick at least the date and an amount column'); return; }
+    const r = readStatement(STMT.rows, { map, headerIndex: Number(f.dataset.h), fileName: STMT.file.name });
+    if (!r.ok) { toast('No rows with a date and an amount in those columns'); return; }
+    previewStatement(r);
+    return;
+  }
+  if (f.id === 'stmt-import-form') { await importStatement(v.last4); return; }
   if (f.id === 'edit-form' || f.id === 'add-manual') {
     const amount = Math.abs(parseFloat(String(v.amount).replace(/,/g, '')));
     if (!(amount > 0)) { toast('Enter an amount'); return; }
@@ -824,6 +997,12 @@ async function onChange(e) {
     toast(amount ? `Budget set: ${moneyRound(amount)} a month` : 'Budget removed');
   } else if (el.id === 'import-file' && el.files[0]) {
     await importFile(el.files[0]);
+  } else if (el.classList.contains('stmt-file') && el.files[0]) {
+    const f = el.files[0];
+    el.value = '';
+    await startStatement(f);
+  } else if (el.id === 'stmt-hdr') {
+    mapSheet(Number(el.value));
   }
 }
 

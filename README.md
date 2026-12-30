@@ -8,6 +8,11 @@ alerts into a ledger, with categories, monthly budgets, bill reminders and a mon
 - **Gmail (main path):** sign in with Google on the phone, and the app reads bank alert e-mails
   and card statements using the read-only Gmail permission. They're parsed on the phone.
   The sign-in token stays in memory and is never stored.
+- **Bank statements (past months, any bank):** pick a statement downloaded from your bank
+  (PDF, XLS/XLSX or CSV) and it's read on the phone. Headers of HDFC, ICICI, SBI, Axis and
+  Kotak statements are recognised; for others you map the columns once. Locked PDFs ask
+  for the password, which is used once and never stored. Opening and closing balances come
+  from the statement, and rows already in Passbook from Gmail or SMS are skipped.
 - **Bank SMS, for banks that don't email:** one ready-made, signed iOS Shortcut
   (`shortcuts/Passbook-SMS.shortcut`), run by a single Message automation. It passes on
   any SMS that mentions an amount; Passbook's parser keeps only real transactions. The text
@@ -48,6 +53,9 @@ js/app.js             UI and state
 js/db.js              IndexedDB wrapper
 js/gmail.js           Google sign-in and Gmail fetch
 js/csv.js             CSV import/export
+js/statement.js       bank statement reader (header detection, PDF table rebuild, dedupe)
+js/stmtfile.js        opens PDF / XLS / XLSX / CSV files in the browser
+vendor/               SheetJS and pdf.js, vendored (no CDN), loaded only for statements
 js/samples.js         made-up demo messages
 tests/                parser unit tests + headless browser smoke test
 shortcuts/Passbook-SMS.shortcut   signed iOS Shortcut (import in one tap)

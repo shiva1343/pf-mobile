@@ -348,3 +348,23 @@ textarea { resize: vertical; min-height: 120px; line-height: 1.4; }
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
 .debug-line { min-height: 1.2em; margin: 6px 0 0; font-size: 12px; overflow-wrap: anywhere; }
+
+/* ---------- statement import ---------- */
+#stmt-import-form input, #stmt-pw-form input, #stmt-map-form select {
+  width: 100%; border: 1px solid var(--rule); background: var(--sheet); border-radius: 10px;
+  padding: 11px 12px; font-size: 16px; margin: 4px 0 8px; -webkit-appearance: none; appearance: none;
+}
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 8px 0; }
+.kv dt { color: var(--ink-2); }
+.kv dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+.mini-list { list-style: none; padding: 0; margin: 8px 0; font-size: 14px; }
+.mini-list li { display: flex; justify-content: space-between; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--rule-soft); }
+.mini-list li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mini-list .debit { color: var(--dr); } .mini-list .credit { color: var(--cr); }
+.table-scroll { overflow-x: auto; margin: 8px 0; }
+table.mini { border-collapse: collapse; font-size: 12px; }
+table.mini th, table.mini td { border: 1px solid var(--rule-soft); padding: 3px 5px; white-space: nowrap; }
+.warn-text { color: var(--warn); }
+.start-steps { text-align: left; }
+.start-steps li { margin: 12px 0; }
+.start-steps .btn { display: block; width: 100%; margin-top: 8px; }

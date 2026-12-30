@@ -2,3 +2,8 @@ node_modules/
 .DS_Store
 tests/artifacts/
 *.local.js
+# Real statements / message exports hold personal data: never commit them.
+exports/
+statements/
+*.statement.pdf
+*-sms-export*.json

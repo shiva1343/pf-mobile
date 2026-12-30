@@ -80,6 +80,21 @@ For banks and cards that email you about every transaction: in Passbook open **M
 then **Gmail**, then **Connect Gmail**, and sign in. Tap **Fetch** whenever you want the
 latest. Messages are read and parsed on your phone only.
 
+### Last month's history: a bank statement
+
+Gmail reads the last 90 days of alert e-mails. For banks that don't e-mail, or to start with
+exact balances, import a statement:
+
+1. In your bank's app or netbanking, download last month's account statement as PDF,
+   Excel (XLS/XLSX) or CSV, and save it to Files.
+2. In Passbook tap **Import statement** (on the first screen, or under **More**), then pick the file.
+3. Locked PDF? Type the password your bank's e-mail gave you. It's used once and not saved.
+4. Check the summary (account, dates, opening and closing balance, how many are new) and
+   tap **Import**. Rows already in Passbook from Gmail or SMS are skipped.
+
+If Passbook doesn't recognise the layout, it asks which column is the date, description,
+withdrawal, deposit and balance. Scanned (image) PDFs have no text; use the Excel or CSV download.
+
 ### SMS, only for banks that don't email (one Shortcut)
 
 Some banks only send an SMS for small payments. One ready-made Shortcut covers them all.

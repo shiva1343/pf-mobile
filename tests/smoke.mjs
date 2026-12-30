@@ -45,13 +45,13 @@ await mkdir(ART, { recursive: true });
 await step('loads and shows empty state', async () => {
   await page.goto(base);
   await page.waitForSelector('html[data-ready="1"]');
-  expect(await page.isVisible('text=Your passbook is empty'), 'empty state missing');
+  expect(await page.isVisible('text=Get your last month'), 'empty state missing');
 });
 
 await step('service worker registers and caches shell', async () => {
   await page.waitForFunction(() => navigator.serviceWorker.controller || navigator.serviceWorker.ready, null, { timeout: 5000 });
   const keys = await page.evaluate(async () => { await navigator.serviceWorker.ready; return caches.keys(); });
-  expect(keys.includes('pf-v4'), `cache missing: ${keys}`);
+  expect(keys.includes('pf-v5'), `cache missing: ${keys}`);
 });
 
 await step('manifest is valid', async () => {
