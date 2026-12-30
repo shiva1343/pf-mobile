@@ -51,7 +51,7 @@ await step('loads and shows empty state', async () => {
 await step('service worker registers and caches shell', async () => {
   await page.waitForFunction(() => navigator.serviceWorker.controller || navigator.serviceWorker.ready, null, { timeout: 5000 });
   const keys = await page.evaluate(async () => { await navigator.serviceWorker.ready; return caches.keys(); });
-  expect(keys.includes('pf-v5'), `cache missing: ${keys}`);
+  expect(keys.includes('pf-v6'), `cache missing: ${keys}`);
 });
 
 await step('manifest is valid', async () => {
@@ -109,7 +109,7 @@ await step('sample data renders home summary, budgets and bills', async () => {
   await page.waitForSelector('.balance-line');
   expect(await page.isVisible('.bl-amount'), 'no total');
   expect(await page.locator('.budget').count() >= 1, 'no budgets');
-  expect(await page.isVisible('text=Due soon'), 'no bills due');
+  expect(await page.isVisible('[data-testid="fold-regular"]'), 'no regular payments');
   await page.screenshot({ path: join(ART, 'home.png') });
 });
 

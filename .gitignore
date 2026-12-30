@@ -7,3 +7,8 @@ exports/
 statements/
 *.statement.pdf
 *-sms-export*.json
+# Real statements / message exports hold personal data: never commit them.
+exports/
+statements/
+*.statement.pdf
+*-sms-export*.json

@@ -5,6 +5,7 @@ import { DEFAULT_CATEGORIES, categorize } from './categories.js';
 import { toCSV, parseCSV } from './csv.js';
 import * as gmail from './gmail.js';
 import { SAMPLE_SMS } from './samples.js';
+import { buildSummary } from './summary.js';
 import { readStatement, matchExisting, statementRowId, FIELDS, FIELD_LABELS } from './statement.js';
 
 // ---------- state ----------
@@ -167,7 +168,7 @@ async function ingestStatements(list) {
     const bill = {
       ...(prev || {}), id, name: `${st.bank || 'Card'}${st.last4 ? ` ••${st.last4}` : ''} bill`,
       amount: st.amountDue, minDue: st.minDue, dueDate: st.dueDate, repeat: 'once', category: 'transfer',
-      fromStatement: true, paid: false,
+      fromStatement: true, paid: false, statementDate: st.statementDate || st.date || prev?.statementDate || null,
     };
     S.bills = S.bills.filter((b) => b.id !== id).concat(bill);
     await db.put('bills', bill);
@@ -264,37 +265,32 @@ function stmtPicker(label, cls = 'btn') {
 
 function viewHome() {
   if (!S.txns.length) return monthBar() + emptyState() + installHint();
+  const sm = buildSummary({ txns: S.txns, accounts: S.accounts, bills: S.bills, catOf: cat }, S.month);
+  const L = sm.ledger;
+  const out = L.current.regular + L.current.daily + L.current.cards;
+  const pct = L.current.income > 0 ? Math.min(100, Math.round((out / L.current.income) * 100)) : (out > 0 ? 100 : 0);
   const s = summary(S.month);
-  const pct = s.income > 0 ? Math.min(100, Math.round((s.spend / s.income) * 100)) : (s.spend > 0 ? 100 : 0);
-  const due = S.bills.filter((b) => !b.paid && daysUntil(b.dueDate) <= 7).sort((a, b) => a.dueDate.localeCompare(b.dueDate));
   const budgets = S.budgets.filter((b) => b.amount > 0).map((b) => ({ ...b, spent: s.byCat.get(b.id) || 0 }))
     .sort((a, b) => b.spent / b.amount - a.spent / a.amount);
-  const unbudgeted = [...s.byCat.entries()].filter(([id, v]) => v > 0 && !budgets.find((b) => b.id === id))
-    .sort((a, b) => b[1] - a[1]).slice(0, 5);
   const recent = S.txns.slice().sort(byDateDesc).slice(0, 5);
+  const noIncome = L.current.income <= 0;
 
   return `${monthBar()}
   <section class="balance-line" aria-label="Month summary">
-    <p class="bl-label">${s.income <= 0 ? 'Spent so far' : s.left >= 0 ? 'Left over' : 'Overspent'}</p>
-    <p class="bl-amount ${s.income > 0 && s.left < 0 ? 'neg' : ''}">${moneyRound(s.income <= 0 ? s.spend : Math.abs(s.left))}</p>
-    <div class="bl-meter" role="img" aria-label="Spent ${pct}% of income"><span data-w="${pct}"></span></div>
-    <dl class="bl-rows">
-      <div><dt>Income</dt><dd class="cr">${moneyRound(s.income)}</dd></div>
-      <div><dt>Spent</dt><dd class="dr">${moneyRound(s.spend)}</dd></div>
-    </dl>
+    <p class="bl-label">${noIncome ? 'Paid out so far' : L.current.left >= 0 ? 'Left this month' : 'Short this month'}</p>
+    <p class="bl-amount ${!noIncome && L.current.left < 0 ? 'neg' : ''}">${moneyRound(noIncome ? out : Math.abs(L.current.left))}</p>
+    <div class="bl-meter" role="img" aria-label="${pct}% of money in is spent or due"><span data-w="${pct}"></span></div>
   </section>
 
-  ${due.length ? `<section class="block">
-    <h2 class="block-title">Due soon</h2>
-    <ul class="bills">${due.map(billRow).join('')}</ul>
-  </section>` : ''}
+  ${monthLedger(sm)}
+  ${cardsFold(sm)}
+  ${regularFold(sm)}
+  ${dailyFold(sm)}
 
   <section class="block">
     <div class="block-head"><h2 class="block-title">Budgets</h2><button class="link" data-action="go" data-view="plan">Edit</button></div>
     ${budgets.length ? `<ul class="budgets">${budgets.map(budgetRow).join('')}</ul>`
       : '<p class="muted">Set a monthly limit for a category in Plan to track it here.</p>'}
-    ${unbudgeted.length ? `<h3 class="sub">Other spending</h3><ul class="catlist">${unbudgeted.map(([id, v]) => `
-      <li><span class="dot" data-color="${esc(cat(id).color)}"></span><span>${esc(cat(id).name)}</span><span class="num">${moneyRound(v)}</span></li>`).join('')}</ul>` : ''}
   </section>
 
   <section class="block">
@@ -302,6 +298,82 @@ function viewHome() {
     ${ledger(recent, { grouped: false })}
   </section>
   ${installHint()}`;
+}
+
+const monthShort = (m) => new Date(`${m}-01T00:00:00`).toLocaleDateString('en-IN', { month: 'long' });
+const signed = (n) => (n < 0 ? `−${moneyRound(-n)}` : moneyRound(n));
+
+/** The two-column page: this month in ink, next month pencilled in. */
+function monthLedger(sm) {
+  const c = sm.ledger.current; const n = sm.ledger.next;
+  const row = (label, a, b, cls = '', sub = '') => `<tr class="${cls}"><th scope="row">${label}${sub ? `<span class="ml-sub">${sub}</span>` : ''}</th><td class="num">${a}</td><td class="num proj">${b}</td></tr>`;
+  return `<section class="block month-ledger" data-testid="month-ledger">
+    <table class="mledger">
+      <caption class="sr-only">${esc(monthShort(sm.month))} so far, and ${esc(monthShort(sm.next))} projected</caption>
+      <thead><tr><td></td><th scope="col">${esc(monthShort(sm.month))}</th><th scope="col" class="proj">${esc(monthShort(sm.next))}<span class="ml-sub">projected</span></th></tr></thead>
+      <tbody>
+        ${row('Money in', moneyRound(c.income), `≈ ${moneyRound(n.income)}`, 'in')}
+        ${row('Regular payments', moneyRound(c.regular), `≈ ${moneyRound(n.regular)}`, '', c.regDue ? `${moneyRound(c.regDue)} still due` : c.regular ? 'all paid' : '')}
+        ${row('Daily spend', moneyRound(c.daily), `≈ ${moneyRound(n.daily)}`, '', 'bank, UPI and cash')}
+        ${row('Card bills', moneyRound(c.cards), `≈ ${moneyRound(n.cards)}`, '', c.cardDue ? `${moneyRound(c.cardDue)} still due` : '')}
+      </tbody>
+      <tfoot>${row('Left', signed(c.left), `≈ ${signed(n.left)}`, c.left < 0 ? 'neg' : '')}</tfoot>
+    </table>
+    <p class="small muted">Card spends count when the card bill is due. Next month uses your regular payments, the card bills coming up and your average daily spend.</p>
+  </section>`;
+}
+
+function fold(name, total, body, { testid = '', sub = false, dot = '' } = {}) {
+  return `<details class="fold${sub ? ' fold-sub' : ''}"${testid ? ` data-testid="${testid}"` : ''}>
+    <summary>${dot ? `<span class="dot" data-color="${esc(dot)}"></span>` : ''}<span class="fold-name">${name}</span><span class="fold-sum">${total}</span></summary>
+    <div class="fold-body">${body}</div>
+  </details>`;
+}
+
+function cardsFold(sm) {
+  if (!sm.cards.length) return '';
+  const body = sm.cards.map((c) => {
+    const st = c.statement;
+    const d = st ? daysUntil(st.dueDate) : null;
+    const tag = !st ? '' : st.status === 'paid' ? '<span class="tag paid">Paid</span>'
+      : st.status === 'part' ? '<span class="tag part">Minimum paid</span>'
+      : `<span class="tag ${d < 0 ? 'late' : 'due'}">${d < 0 ? `${-d} day${d === -1 ? '' : 's'} overdue` : d === 0 ? 'Due today' : `Due in ${d} day${d === 1 ? '' : 's'}`}</span>`;
+    const stmt = st ? `<dl class="kv card-kv">
+        <dt>Last statement</dt><dd>${esc(money(st.amount))}</dd>
+        ${st.minDue != null ? `<dt>Minimum due</dt><dd>${esc(money(st.minDue))}</dd>` : ''}
+        <dt>Due date</dt><dd>${esc(fmtDay(st.dueDate))}</dd>
+        <dt>Status</dt><dd>${tag}</dd>
+      </dl>
+      ${st.status !== 'paid' ? `<button class="btn small" data-action="bill-paid" data-id="${esc(st.billId)}">Mark statement paid</button>` : ''}`
+      : '<p class="small muted">No statement yet. Card statements arrive with Gmail.</p>';
+    const since = st ? `Spent since the statement on ${esc(fmtDay(st.statementDate))}` : 'Spends on this card';
+    return fold(`${esc(c.name)}`, `<span class="fold-k">unbilled</span> ${moneyRound(c.unbilled)}`,
+      `${stmt}<h3 class="sub">${since}</h3>${c.spends.length ? ledger(c.spends, { grouped: false }) : '<p class="small muted">Nothing yet.</p>'}`, { sub: true });
+  }).join('');
+  return `<section class="block folds">${fold('Credit cards', `<span class="fold-k">unbilled</span> ${moneyRound(sm.unbilled)}`, body, { testid: 'fold-cards' })}</section>`;
+}
+
+function regularFold(sm) {
+  const items = sm.regular.items;
+  const rows = items.map((i) => {
+    const d = daysUntil(i.dueDate);
+    const tag = i.status === 'paid' ? '<span class="tag paid">Paid</span>' : `<span class="tag ${d < 0 ? 'late' : 'due'}">${d < 0 ? 'Overdue' : `Due ${esc(fmtDay(i.dueDate))}`}</span>`;
+    return `<li class="reg-row"><span class="dot" data-color="${esc(cat(i.category).color)}"></span><span class="reg-name">${esc(i.name)}${i.source === 'auto' ? '<span class="ml-sub">repeats monthly</span>' : ''}</span>${tag}<span class="num">${money(i.amount)}</span></li>`;
+  }).join('');
+  // Header: what's still to pay leads; what's already gone out sits under it.
+  const sum = !items.length ? moneyRound(0) : sm.regular.due
+    ? `${moneyRound(sm.regular.due)} <span class="fold-k">due</span><small>${moneyRound(sm.regular.paid)} paid</small>`
+    : `${moneyRound(sm.regular.paid)} <span class="fold-k">paid</span>`;
+  const body = items.length ? `<ul class="reg-list">${rows}</ul><p class="small muted">EMIs, SIPs, RDs, rent, insurance and subscriptions: your bills in Plan, plus payments that repeat each month.</p>`
+    : '<p class="small muted">Nothing regular yet. Add rent, EMIs or SIPs as bills in Plan, or they’ll show up here once they repeat for two months.</p>';
+  return `<section class="block folds">${fold('Regular payments', sum, body, { testid: 'fold-regular' })}</section>`;
+}
+
+function dailyFold(sm) {
+  const g = sm.daily.groups;
+  const body = g.length ? g.map((x) => fold(esc(cat(x.id).name), moneyRound(x.total), ledger(x.txns, { grouped: false }), { sub: true, dot: cat(x.id).color })).join('')
+    : '<p class="small muted">No daily spending this month yet.</p>';
+  return `<section class="block folds">${fold('Daily spending', moneyRound(sm.daily.total), body, { testid: 'fold-daily' })}</section>`;
 }
 
 function budgetRow(b) {
@@ -313,16 +385,6 @@ function budgetRow(b) {
       <span class="num">${moneyRound(b.spent)} <span class="muted">of ${moneyRound(b.amount)}</span></span></div>
     <div class="meter"><span data-w="${Math.min(100, Math.max(0, pct))}"></span></div>
     <p class="budget-note">${pct >= 100 ? `${moneyRound(b.spent - b.amount)} over` : `${moneyRound(b.amount - b.spent)} left`}</p>
-  </li>`;
-}
-
-function billRow(b) {
-  const d = daysUntil(b.dueDate);
-  const when = d < 0 ? `${-d} day${d === -1 ? '' : 's'} overdue` : d === 0 ? 'Due today' : d === 1 ? 'Due tomorrow' : `Due in ${d} days · ${fmtDay(b.dueDate)}`;
-  return `<li class="bill ${d < 0 ? 'overdue' : d <= 2 ? 'soon' : ''}">
-    <div><p class="bill-name">${esc(b.name)}</p><p class="bill-when">${esc(when)}</p></div>
-    <span class="num">${money(b.amount)}</span>
-    <button class="btn small" data-action="bill-paid" data-id="${esc(b.id)}">Mark paid</button>
   </li>`;
 }
 
