@@ -51,7 +51,7 @@ await step('loads and shows empty state', async () => {
 await step('service worker registers and caches shell', async () => {
   await page.waitForFunction(() => navigator.serviceWorker.controller || navigator.serviceWorker.ready, null, { timeout: 5000 });
   const keys = await page.evaluate(async () => { await navigator.serviceWorker.ready; return caches.keys(); });
-  expect(keys.includes('pf-v3'), `cache missing: ${keys}`);
+  expect(keys.includes('pf-v4'), `cache missing: ${keys}`);
 });
 
 await step('manifest is valid', async () => {
@@ -83,6 +83,19 @@ await step('#sms= fragment (Shortcut) imports and clears the URL', async () => {
     r.onsuccess = () => { const q = r.result.transaction('txns').objectStore('txns').count(); q.onsuccess = () => res(q.result); };
   }));
   expect(n === 3, `expected 3 txns, got ${n}`);
+});
+
+await step('#sms= with a raw & and + (lax URL Encode) still imports the whole message', async () => {
+  const text = 'Sent Rs.99.00 From HDFC Bank A/C *1234 To M&S+FOODS On 14/12/24 Ref 434900000077';
+  const lax = encodeURIComponent(text).replace(/%26/g, '&').replace(/%2B/g, '+');
+  await page.goto(`${base}#sms=${lax}`);
+  await page.waitForSelector('html[data-ready="1"]');
+  await page.waitForFunction(() => !location.hash);
+  const n = await page.evaluate(() => new Promise((res) => {
+    const r = indexedDB.open('pf-mobile');
+    r.onsuccess = () => { const q = r.result.transaction('txns').objectStore('txns').getAll(); q.onsuccess = () => res(q.result.filter((t) => t.amount === 99).map((t) => t.raw || t.note || t.merchant || '')); };
+  }));
+  expect(n.length === 1, `expected one Rs 99 txn, got ${JSON.stringify(n)}`);
 });
 
 await step('sample data renders home summary, budgets and bills', async () => {

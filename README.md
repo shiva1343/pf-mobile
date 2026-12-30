@@ -9,9 +9,9 @@ alerts into a ledger, with categories, monthly budgets, bill reminders and a mon
   and card statements using the read-only Gmail permission. They're parsed on the phone.
   The sign-in token stays in memory and is never stored.
 - **Bank SMS, for banks that don't email:** one ready-made, signed iOS Shortcut
-  (`shortcuts/Passbook-SMS.shortcut`), run by a single Message automation. It passes on only
-  transactions from the banks you list, opening the app with the message after the `#` in the
-  address, so the text never reaches a server. You can also paste messages by hand.
+  (`shortcuts/Passbook-SMS.shortcut`), run by a single Message automation. It passes on
+  any SMS that mentions an amount; Passbook's parser keeps only real transactions. The text
+  rides after the `#` of the app's address, so the text never reaches a server. You can also paste messages by hand.
 - **Use it in Safari.** The Shortcut can only open Safari, and a Home Screen *web app* has
   separate storage on iPhone, so the Home Screen icon is added with "Open as Web App" off
   (the manifest uses `display: browser`). If it's opened as a web app anyway, it shows a warning.
@@ -61,7 +61,7 @@ No build step: the files are served as they are.
 
 ```sh
 python3 -m http.server 8787        # then open http://localhost:8787
-npm test                           # parser + Shortcut-filter unit tests (Node 20+)
+npm test                           # parser + Shortcut unit tests (Node 20+)
 python3 tools/build_shortcut.py    # rebuild + sign the Shortcut after changing it
 npm install && npm run smoke       # headless smoke test (uses your installed Google Chrome)
 ```

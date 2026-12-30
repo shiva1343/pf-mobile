@@ -4,12 +4,13 @@
     python3 tools/build_shortcut.py          # writes shortcuts/Passbook-SMS.shortcut
 
 What the Shortcut does (run by ONE Message automation that fires on every SMS):
-  1. Asks on import for (a) your Passbook web address and (b) your SMS-only banks.
-  2. Joins the sender and the message text and checks them with one pattern:
-     - the sender/text mentions one of YOUR banks, and
-     - it looks like a transaction (debited / credited / spent / sent / paid ...), and
-     - it is not an OTP.
-  3. Only if all three hold: opens  <your address>#sms=<message, URL-encoded>  in Safari.
+  1. Asks once, on import, for your Passbook web address (nothing is asked when it runs).
+  2. Takes the message text it was given. Run by hand from the Shortcuts app (no input),
+     it asks you to type or paste a message instead, so you can test it.
+  3. A loose check so Safari doesn't open for every chat message: the text must show an
+     amount (Rs / INR / ₹ followed by a number) or say debited / credited. No sender or OTP
+     filtering here; Passbook's parser decides what is a transaction.
+  4. Opens  <your address>#sms=<message, URL-encoded>  in Safari.
      The text sits after the '#', so it never reaches any server.
 
 Signing uses macOS's own `shortcuts sign --mode anyone` (needs a Mac signed in to iCloud).
@@ -27,11 +28,18 @@ SIGNED = OUT_DIR / 'Passbook-SMS.shortcut'
 
 OBJ = '\ufffc'  # placeholder character Shortcuts uses for an inserted variable
 
-# Default bank list: sender short codes + names. Edited by the user on import.
-DEFAULT_BANKS = 'HDFCBK|ICICIB|ICICIT|SBIINB|SBIUPI|ATMSBI|AXISBK|KOTAKB|HDFC Bank|ICICI Bank|SBI|Axis Bank|Kotak'
 DEFAULT_URL = 'https://YOUR-NAME.github.io/pf-mobile/'
-TXN_WORDS = 'debit|credit|spent|sent|paid|withdraw|purchase|txn|transaction'
-NOT_WORDS = 'OTP|one.time.password|verification code'
+# Loose "looks like money" check (ICU regex, case-insensitive). Kept in sync with tests/shortcut.test.mjs.
+MONEY_PATTERN = r'(?i)(?:rs\.?|inr|₹)\s*\d|\b(?:debited|credited)\b'
+
+# Accept any input type, so an automation's Message (or its Content text) always gets through.
+INPUT_CLASSES = [
+    'WFAppStoreAppContentItem', 'WFArticleContentItem', 'WFContactContentItem', 'WFDateContentItem',
+    'WFEmailAddressContentItem', 'WFGenericFileContentItem', 'WFImageContentItem', 'WFiTunesProductContentItem',
+    'WFLocationContentItem', 'WFDCMapsLinkContentItem', 'WFAVAssetContentItem', 'WFPDFContentItem',
+    'WFPhoneNumberContentItem', 'WFRichTextContentItem', 'WFSafariWebPageContentItem', 'WFStringContentItem',
+    'WFURLContentItem',
+]
 
 
 def uid():
@@ -70,39 +78,30 @@ def action(ident, **params):
 
 
 def build():
-    u_url, u_banks, u_all, u_pat, u_match, u_enc, u_link = (uid() for _ in range(7))
+    u_url, u_msg, u_match, u_enc, u_link = (uid() for _ in range(5))
     group = uid()
     actions = [
-        # 0: your app address (import question)
+        # 0: your app address (import question; asked once when the shortcut is added)
         action('is.workflow.actions.gettext', UUID=u_url, CustomOutputName='Passbook address',
                WFTextActionText=DEFAULT_URL),
-        # 1: your SMS-only banks (import question)
-        action('is.workflow.actions.gettext', UUID=u_banks, CustomOutputName='My SMS banks',
-               WFTextActionText=DEFAULT_BANKS),
-        # 2: sender + message text
-        action('is.workflow.actions.gettext', UUID=u_all, CustomOutputName='Sender and message',
-               WFTextActionText=tokens(shortcut_input('Sender'), '\n', shortcut_input())),
-        # 3: the filter pattern: one of my banks AND a transaction word AND not an OTP
-        action('is.workflow.actions.gettext', UUID=u_pat, CustomOutputName='Filter',
-               WFTextActionText=tokens('(?is)^(?=.*(', out(u_banks, 'My SMS banks'),
-                                       f'))(?=.*({TXN_WORDS}))(?!.*({NOT_WORDS}))')),
-        # 4: match
-        action('is.workflow.actions.text.match', UUID=u_match,
-               WFMatchTextPattern=tokens(out(u_pat, 'Filter')),
-               text=tokens(out(u_all, 'Sender and message')),
-               WFMatchTextCaseSensitive=False),
-        # 5: if it matched
+        # 1: the message as plain text (Shortcut Input; a Message object turns into its text)
+        action('is.workflow.actions.gettext', UUID=u_msg, CustomOutputName='Message text',
+               WFTextActionText=tokens(shortcut_input())),
+        # 2: does it look like money?
+        action('is.workflow.actions.text.match', UUID=u_match, WFMatchTextPattern=MONEY_PATTERN,
+               text=tokens(out(u_msg, 'Message text')), WFMatchTextCaseSensitive=False),
+        # 3: if it matched
         action('is.workflow.actions.conditional', GroupingIdentifier=group, WFControlFlowMode=0,
                WFCondition=100, WFInput={'Type': 'Variable', 'Variable': var(out(u_match, 'Matches'))}),
-        # 6: URL-encode the message text
+        # 4: URL-encode the message text
         action('is.workflow.actions.urlencode', UUID=u_enc, WFEncodeMode='Encode',
-               WFInput=tokens(shortcut_input())),
-        # 7: address#sms=encoded
+               WFInput=tokens(out(u_msg, 'Message text'))),
+        # 5: address#sms=encoded
         action('is.workflow.actions.gettext', UUID=u_link, CustomOutputName='Passbook link',
                WFTextActionText=tokens(out(u_url, 'Passbook address'), '#sms=', out(u_enc, 'URL Encoded Text'))),
-        # 8: open it in Safari
+        # 6: open it in Safari
         action('is.workflow.actions.openurl', WFInput=tokens(out(u_link, 'Passbook link')), Show=True),
-        # 9: end if
+        # 7: end if
         action('is.workflow.actions.conditional', GroupingIdentifier=group, WFControlFlowMode=2),
     ]
     return {
@@ -112,17 +111,16 @@ def build():
         'WFWorkflowIcon': {'WFWorkflowIconStartColor': 463140863, 'WFWorkflowIconGlyphNumber': 59511},
         'WFWorkflowTypes': [],
         'WFWorkflowHasShortcutInputVariables': True,
-        'WFWorkflowInputContentItemClasses': ['WFStringContentItem', 'WFGenericFileContentItem'],
+        'WFWorkflowInputContentItemClasses': INPUT_CLASSES,
         'WFWorkflowOutputContentItemClasses': [],
         'WFWorkflowHasOutputFallback': False,
-        'WFWorkflowNoInputBehavior': {'Name': 'WFWorkflowNoInputBehaviorDoNothing', 'Parameters': {}},
+        # Run by hand from the Shortcuts app: ask for a message to test with.
+        'WFWorkflowNoInputBehavior': {'Name': 'WFWorkflowNoInputBehaviorAskForInput',
+                                      'Parameters': {'ItemClass': 'WFStringContentItem'}},
         'WFWorkflowImportQuestions': [
             {'ActionIndex': 0, 'Category': 'Parameter', 'ParameterKey': 'WFTextActionText',
              'DefaultValue': DEFAULT_URL,
              'Text': 'Your Passbook web address (shown in Passbook under More, Bank SMS automation).'},
-            {'ActionIndex': 1, 'Category': 'Parameter', 'ParameterKey': 'WFTextActionText',
-             'DefaultValue': DEFAULT_BANKS,
-             'Text': 'Banks that only send SMS (not email), separated by |. Sender codes like HDFCBK or names like Kotak both work.'},
         ],
         'WFWorkflowActions': actions,
     }

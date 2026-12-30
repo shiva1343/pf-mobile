@@ -169,8 +169,16 @@ const GMAIL_CURRENT = 'pf-gmail-current'; // which e-mail was being read, kept i
 async function handleFragment() {
   const h = location.hash.slice(1);
   if (!h) return;
-  const params = new URLSearchParams(h);
-  const text = params.get('sms') || params.get('text');
+  // The Shortcut's URL Encode may leave '&', '+' or '=' as they are, so take everything
+  // after "sms=" literally instead of splitting it like a query string.
+  let text = '';
+  const m = h.match(/^(sms|text)=([\s\S]*)$/);
+  if (m) {
+    try { text = decodeURIComponent(m[2]); } catch { text = m[2]; }
+  } else {
+    const params = new URLSearchParams(h);
+    text = params.get('sms') || params.get('text') || '';
+  }
   // Clear the fragment right away so a reload doesn't re-import and the text
   // doesn't linger in history.
   history.replaceState(null, '', location.pathname + location.search);
@@ -403,15 +411,16 @@ function viewMore() {
 
   <section class="block" id="shortcut">
     <h2 class="block-title">Bank SMS automation</h2>
-    <p class="muted">For banks that don’t email every transaction. One Shortcut checks each SMS and passes only those banks’ transactions to Passbook. OTPs and other messages are ignored.</p>
+    <p class="muted">For banks that don’t email every transaction. One Shortcut passes each SMS that mentions an amount to Passbook, which keeps only real transactions. OTPs and other messages are ignored.</p>
     <a class="btn primary" href="shortcuts/Passbook-SMS.shortcut" download="Passbook-SMS.shortcut" data-testid="get-shortcut">Get the Shortcut</a>
     <p class="small muted">When Shortcuts asks for your Passbook address, paste this:</p>
     <div class="copyline"><code id="sc-url">${esc(base)}</code><button class="btn small" data-action="copy" data-target="sc-url">Copy</button></div>
     <ol class="steps">
-      <li>Tap <b>Get the Shortcut</b>, then <b>Add Shortcut</b>. Paste the address above, and list the banks that only send SMS (for example <b>KOTAKB|Kotak</b>).</li>
-      <li>In Shortcuts open <b>Automation</b>, tap <b>+</b>, then <b>Message</b>. Leave Sender and Message Contains empty, so it runs for every SMS.</li>
-      <li>Choose <b>Run Immediately</b>, tap <b>Next</b>, then pick <b>Passbook SMS</b>.</li>
+      <li>Tap <b>Get the Shortcut</b>, then <b>Add Shortcut</b>, and paste the address above when asked.</li>
+      <li>Test it: in Shortcuts tap <b>Passbook SMS</b>, paste a bank SMS, tap <b>Done</b>. Safari should open Passbook and add it.</li>
+      <li>In Shortcuts open <b>Automation</b>, tap <b>+</b>, then <b>Message</b>. Leave Sender and Message Contains empty. Choose <b>Run Immediately</b>, tap <b>Next</b>, pick <b>Passbook SMS</b>.</li>
     </ol>
+    <p class="small muted">Safari can only open while the iPhone is unlocked. SMS that arrive while it’s locked may not reach Passbook; paste those with <b>+</b>.</p>
     <p class="small muted">The message travels after the # in the link, so it never reaches any server, not even the one hosting this app.</p>
   </section>
 

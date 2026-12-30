@@ -38,6 +38,7 @@ const NOT_TXN = [
   /\b(minimum amount due|total amount due|min\.? amt due|payment due date|is due (on|by)|due by)\b/i,
   /\bmandate\b.*\b(created|registered|set up)\b/i,
 ];
+const SAFETY_FOOTER = /\b(?:never|do not|don'?t|pls do not|please do not|not to)\s+(?:share|disclose|tell)\b[^.]{0,40}?\b(?:otp|one[- ]time password|verification code|passcode|pin|cvv)\b[^.]*/gi;
 const PROMO = /\b(offer|apply now|pre-?approved|win |cashback up to|limited period|click here to|loan of up to|upgrade your)\b/i;
 
 const DEBIT_WORDS = /\b(debited|debit(?!\s*card)|spent|paid|sent|withdrawn|withdrawal|purchase[d]?|charged|deducted|txn of|transaction of|used for|dr\b\.?|transferred)/ig;
@@ -206,7 +207,9 @@ export function normalize(text) {
 export function parseMessage(input, opts = {}) {
   const text = normalize(input);
   if (!text || text.length < 12) return null;
-  if (NOT_TXN.some((re) => re.test(text))) return null;
+  // Safety footers ("Never share your OTP") appear on real transaction alerts; drop them first.
+  const forCheck = text.replace(SAFETY_FOOTER, ' ');
+  if (NOT_TXN.some((re) => re.test(forCheck))) return null;
 
   const balances = extractBalance(text);
   // Mask balance phrases so their amounts aren't taken as the transaction amount.

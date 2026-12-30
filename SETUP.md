@@ -83,25 +83,32 @@ latest. Messages are read and parsed on your phone only.
 ### SMS, only for banks that don't email (one Shortcut)
 
 Some banks only send an SMS for small payments. One ready-made Shortcut covers them all.
-It checks each SMS and passes on only transactions from the banks you list. OTPs and
-everything else are ignored.
+It passes every SMS that mentions an amount (Rs / INR / ₹, or "debited" / "credited") to
+Passbook. Passbook's own parser keeps the transactions and drops OTPs, offers and the rest,
+so there is no bank list to keep up to date.
 
 1. In Passbook open **More**, then **Bank SMS automation**. Tap **Copy** next to your address,
    then tap **Get the Shortcut**. (Or open `shortcuts/Passbook-SMS.shortcut` from your
    GitHub copy.) If Safari only downloads it, open **Downloads** and tap it.
-2. Tap **Add Shortcut**. When it asks, paste your Passbook address. Then type the banks that
-   only send SMS, separated by `|`. Use the sender code (the part after `AD-`/`VM-` in
-   Messages, for example `KOTAKB`) and/or the bank name, for example `KOTAKB|Kotak`.
-3. In Shortcuts open **Automation**, tap **+**, then **Message**. Leave **Sender** and
-   **Message Contains** empty, so it runs for every SMS. (If your iPhone insists on a word,
-   use `Rs`.)
-4. Choose **Run Immediately**, tap **Next**, then pick **Passbook SMS**.
+2. Tap **Add Shortcut** and paste your Passbook address when it asks. That's the only question.
+3. **Test it by hand:** copy a bank SMS from Messages, open Shortcuts, tap **Passbook SMS**,
+   paste the message and tap **Done**. Safari opens Passbook and shows "Added 1 transaction".
+   (The first time, iOS may ask to allow opening Safari: tap **Allow**.)
+4. In Shortcuts open **Automation**, tap **+**, then **Message**. Leave **Sender** and
+   **Message Contains** empty, so it runs for every SMS (if your iPhone insists on a word,
+   use `Rs`). Choose **Run Immediately**, tap **Next**, then pick **Passbook SMS**.
 
-When a matching SMS arrives, Safari opens Passbook for a moment and adds the transaction.
+When a bank SMS arrives, Safari opens Passbook for a moment and adds the transaction.
 The message travels after the `#` in the link. Browsers never send that part to any server,
 so GitHub doesn't see it either.
 
-To change your bank list later, open the shortcut in Shortcuts and edit the second text box.
+If nothing happens:
+- Run the hand test in step 3 first. If that works, the problem is the automation.
+- Open the automation and check it says **Run Immediately**, and that the **Run Shortcut**
+  action's input is **Shortcut Input** (tap it to choose). On some iOS versions you can pick
+  **Message → Content** instead; that works too.
+- Safari can only open while the iPhone is unlocked. Messages that arrive while it is
+  locked may be skipped; paste those by hand.
 
 You can always paste messages by hand too: tap **+**, paste one or more SMS (leave a blank
 line between them), then tap **Add**. Duplicates are skipped automatically.
