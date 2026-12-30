@@ -119,7 +119,7 @@ async function ingest(parsed, source) {
       id: uid(), date: p.date || today(), type: p.type, amount: Math.round(p.amount * 100) / 100,
       merchant: p.merchant || '', last4: p.last4 || '', bank: p.bank || '', channel: p.channel || '',
       ref: p.ref || '', balance: p.balance ?? null, note: p.note || '',
-      raw: (p.raw || '').slice(0, 600), source: p.source || source, createdAt: Date.now(),
+      raw: (p.raw || '').slice(0, 600), source: p.source || source, sourceId: p.sourceId || '', createdAt: Date.now(),
     };
     if (findDuplicate(t)) { dupes++; continue; }
     const a = p.accountId ? acct(p.accountId) : accountFor({ ...p, date: t.date });
@@ -162,6 +162,8 @@ async function ingestStatements(list) {
   }
   return n;
 }
+
+const GMAIL_CURRENT = 'pf-gmail-current'; // which e-mail was being read, kept if the app froze or closed
 
 // ---------- URL fragment intake (iOS Shortcut) ----------
 async function handleFragment() {
@@ -390,8 +392,10 @@ function viewMore() {
     <h2 class="block-title">Gmail</h2>
     ${hasId ? `<p class="muted">Reads bank alert e-mails and card statements on this phone. Google only sees the sign-in and the read request.</p>
       <p class="small muted">${esc(sync)}</p>
+      ${gmailStalled()}
       <div class="row-btns"><button class="btn primary" data-action="gmail-sync" ${S.busy ? 'disabled' : ''}>${S.busy ? 'Checking…' : 'Check Gmail'}</button>
       ${gmail.isSignedIn() ? '<button class="btn" data-action="gmail-signout">Disconnect</button>' : ''}</div>
+      <p class="small muted debug-line" id="gmail-status" aria-live="polite"></p>
       <details><summary>Search used</summary><textarea id="gq" rows="3" aria-label="Gmail search">${esc(S.gmailQuery)}</textarea>
       <button class="btn small" data-action="gmail-query">Save search</button> <button class="btn small ghost" data-action="gmail-query-reset">Reset</button></details>`
       : '<p class="muted">Gmail isn’t set up yet. Put your own Google client ID in <code>config.js</code> — SETUP.md walks through it in about ten minutes.</p>'}
@@ -439,6 +443,14 @@ function viewMore() {
     ${S.txns.some((t) => t.source === 'sample') ? '<button class="btn" data-action="clear-samples">Remove sample data</button>' : ''}
     <button class="btn danger" data-action="erase">Erase everything on this phone</button>
   </section>`;
+}
+
+function gmailStalled() {
+  if (S.busy) return '';
+  let c = null;
+  try { c = JSON.parse(localStorage.getItem(GMAIL_CURRENT) || 'null'); } catch {}
+  if (!c) return '';
+  return `<p class="small hint warn" data-testid="gmail-stalled">The last Gmail check stopped while reading an e-mail from ${esc(c.from)} (“${esc(c.subject)}”, id ${esc(c.id)}). Checking again skips e-mails already saved.</p>`;
 }
 
 function installHint() {
@@ -564,22 +576,44 @@ async function markBillPaid(id) {
   render();
 }
 
+function gmailStatus(text) {
+  const el = $('#gmail-status');
+  if (el) el.textContent = text;
+}
+
 async function gmailSync() {
   S.busy = true; render();
+  const btn = (t) => { const b = $('[data-action="gmail-sync"]'); if (b) b.textContent = t; };
+  const totals = { added: 0, dupes: 0, bills: 0 };
   try {
     const started = Math.floor(Date.now() / 1000);
+    btn('Searching…');
+    const skip = new Set(S.txns.filter((t) => t.source === 'gmail' && t.sourceId).map((t) => t.sourceId));
     const r = await gmail.fetchAlerts({
       query: S.gmailQuery,
       afterEpoch: S.lastGmailSync ? S.lastGmailSync - 86400 : 0,
-      onProgress: (n, total) => { const b = $('[data-action="gmail-sync"]'); if (b) b.textContent = `Reading ${n} of ${total}…`; },
+      skip,
+      onProgress: (n, total) => btn(`Reading ${n} of ${total}…`),
+      onStart: ({ id, from, subject, done, total }) => {
+        const who = (from.match(/<([^>]+)>/) || [, from])[1];
+        try { localStorage.setItem(GMAIL_CURRENT, JSON.stringify({ id, from: who, subject: subject.slice(0, 80), at: Date.now() })); } catch {}
+        gmailStatus(`${done + 1}/${total} · ${who} · ${subject.slice(0, 40)} · ${id}`);
+      },
+      onBatch: async ({ txns, statements }) => {
+        const a = await ingest(txns, 'gmail');
+        totals.added += a.added; totals.dupes += a.dupes;
+        totals.bills += await ingestStatements(statements);
+      },
     });
-    const added = await ingest(r.txns, 'gmail');
-    const bills = await ingestStatements(r.statements);
+    btn('Saving…');
+    try { localStorage.removeItem(GMAIL_CURRENT); } catch {}
     S.lastGmailSync = started;
     await db.setMeta('lastGmailSync', started);
-    toast(`Read ${r.scanned} e-mails: ${added.added} new, ${added.dupes} already here${bills ? `, ${bills} bill${bills > 1 ? 's' : ''}` : ''}`);
+    const extra = [r.failed ? `${r.failed} couldn’t be read` : '', r.more ? 'more remain, check again' : ''].filter(Boolean).join('; ');
+    toast(`Read ${r.scanned} e-mails: ${totals.added} new, ${totals.dupes} already here${totals.bills ? `, ${totals.bills} bill${totals.bills > 1 ? 's' : ''}` : ''}${extra ? ` (${extra})` : ''}`);
   } catch (e) {
-    toast(e.message || 'Gmail check failed');
+    try { localStorage.removeItem(GMAIL_CURRENT); } catch {}
+    toast(`${e.message || 'Gmail check failed'}${totals.added ? ` (${totals.added} saved before it stopped)` : ''}`);
   } finally {
     S.busy = false; render();
   }

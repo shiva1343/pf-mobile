@@ -1,5 +1,5 @@
 // Offline support: the app shell is cached; nothing else is ever cached or sent.
-const VERSION = 'pf-v2';
+const VERSION = 'pf-v3';
 // GitHub Pages sends Cache-Control: max-age=600, so every network fetch here skips the
 // browser's HTTP cache; otherwise a stale config.js or shell file can stick around.
 const fresh = (req) => fetch(req, { cache: 'no-store' });

@@ -2,7 +2,7 @@
 // Sign-in uses Google Identity Services (loaded from accounts.google.com only when you tap
 // "Connect Gmail"). The access token lives in memory only and is never stored or sent
 // anywhere except Google's own APIs.
-import { parseEmail } from './parser.js';
+import { parseEmail, htmlToText } from './parser.js';
 
 const GIS_SRC = 'https://accounts.google.com/gsi/client';
 const API = 'https://gmail.googleapis.com/gmail/v1/users/me';
@@ -61,12 +61,36 @@ export function signOut() {
 
 export const isSignedIn = () => !!token && Date.now() < tokenExpiry;
 
-async function api(path) {
-  const r = await fetch(`${API}${path}`, { headers: { Authorization: `Bearer ${token}` } });
-  if (r.status === 401) { token = null; throw new Error('Google sign-in expired. Connect Gmail again.'); }
-  if (!r.ok) throw new Error(`Gmail returned ${r.status}.`);
-  return r.json();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const TIMEOUT_MS = 15000;
+
+/** GET a Gmail API path with a timeout and retries on 429 / 5xx / network errors. */
+async function api(path, { tries = 4 } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), TIMEOUT_OVERRIDE || TIMEOUT_MS);
+    let r;
+    try {
+      r = await fetch(`${API}${path}`, { headers: { Authorization: `Bearer ${token}` }, signal: ctl.signal });
+    } catch (e) {
+      r = null; // timeout or network error: retry
+    } finally {
+      clearTimeout(timer);
+    }
+    if (r && r.status === 401) { token = null; throw new Error('Google sign-in expired. Connect Gmail again.'); }
+    if (r && r.ok) return r.json();
+    const retryable = !r || r.status === 429 || r.status >= 500;
+    if (!retryable || attempt >= tries) throw new Error(r ? `Gmail returned ${r.status}.` : 'Gmail didn’t answer. Check your connection.');
+    const wait = Number(r && r.headers.get('retry-after')) * 1000 || 500 * 2 ** (attempt - 1);
+    await sleep(Math.min(wait, 8000) + Math.random() * 250);
+  }
 }
+
+export const _testing = {
+  setToken(t, ttlSec = 3600) { token = t; tokenExpiry = Date.now() + ttlSec * 1000; },
+  setTimeoutMs(ms) { TIMEOUT_OVERRIDE = ms; },
+};
+let TIMEOUT_OVERRIDE = 0;
 
 function b64(data) {
   const s = atob(data.replace(/-/g, '+').replace(/_/g, '/'));
@@ -86,46 +110,75 @@ function bodyOf(payload) {
     (p.parts || []).forEach(walk);
   };
   walk(payload);
-  return html || plain;
+  // Bank e-mails can be huge HTML. Strip tags first, then cap what the parser sees.
+  const text = html ? htmlToText(html.slice(0, 400000)) : plain;
+  return text.slice(0, 20000);
 }
 
 const header = (payload, name) =>
   ((payload.headers || []).find((h) => h.name.toLowerCase() === name) || {}).value || '';
 
 /**
- * Fetch matching messages and parse them locally.
- * Returns { txns: [...], statements: [...], scanned }.
+ * Fetch matching messages (newest first) and parse them locally.
+ * - max caps how many e-mails one check reads (the first check covers the last 90 days).
+ * - skip: Set of message ids already imported; they aren't downloaded again.
+ * - onProgress(done, total) after each message; onBatch({txns, statements}) every `batch`
+ *   messages so results are saved as they come and nothing is lost if the check stops.
+ * onStart({id, from, subject}) runs just before a message is parsed (for the debug line).
+ * One failing message never stops the rest; it's counted in `failed`.
+ * Returns { scanned, failed, skipped, total, more }.
  */
-export async function fetchAlerts({ query = DEFAULT_QUERY, afterEpoch = 0, max = 150, onProgress } = {}) {
+export async function fetchAlerts({ query = DEFAULT_QUERY, afterEpoch = 0, max = 500, skip = new Set(),
+  batch = 25, concurrency = 3, onProgress, onBatch, onStart } = {}) {
   if (!isSignedIn()) await signIn();
   const q = afterEpoch ? `${query} after:${Math.floor(afterEpoch)}` : `${query} newer_than:90d`;
   const ids = [];
   let pageToken = '';
-  while (ids.length < max) {
-    const page = await api(`/messages?maxResults=100&q=${encodeURIComponent(q)}${pageToken ? `&pageToken=${pageToken}` : ''}`);
+  let more = false;
+  for (;;) {
+    const page = await api(`/messages?maxResults=100&q=${encodeURIComponent(q)}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`);
     (page.messages || []).forEach((m) => ids.push(m.id));
     if (!page.nextPageToken) break;
+    if (ids.length >= max) { more = true; break; }
     pageToken = page.nextPageToken;
   }
-  const out = { txns: [], statements: [], scanned: 0 };
-  const queue = ids.slice(0, max);
+  if (ids.length > max) more = true;
+  const todo = ids.slice(0, max).filter((id) => !skip.has(id));
+  const res = { scanned: 0, failed: 0, skipped: Math.min(ids.length, max) - todo.length, total: todo.length, more };
+  let pending = { txns: [], statements: [] };
+  let sinceFlush = 0;
+  let flushing = Promise.resolve();
+  const flush = () => {
+    const chunk = pending;
+    pending = { txns: [], statements: [] };
+    sinceFlush = 0;
+    if (onBatch && (chunk.txns.length || chunk.statements.length)) flushing = flushing.then(() => onBatch(chunk));
+    return flushing;
+  };
+  const queue = todo.slice();
   const worker = async () => {
     while (queue.length) {
       const id = queue.shift();
-      const msg = await api(`/messages/${id}?format=full`);
-      out.scanned++;
-      onProgress && onProgress(out.scanned, ids.length);
-      const date = new Date(Number(msg.internalDate)).toISOString().slice(0, 10);
-      const r = parseEmail({
-        subject: header(msg.payload, 'subject'),
-        from: header(msg.payload, 'from'),
-        body: bodyOf(msg.payload),
-        date,
-      });
-      if (r.txn) out.txns.push({ ...r.txn, source: 'gmail', sourceId: id });
-      if (r.statement) out.statements.push({ ...r.statement, sourceId: id, date });
+      try {
+        const msg = await api(`/messages/${id}?format=full`);
+        const date = new Date(Number(msg.internalDate)).toISOString().slice(0, 10);
+        const subject = header(msg.payload, 'subject');
+        const from = header(msg.payload, 'from');
+        if (onStart) onStart({ id, from, subject, done: res.scanned, total: res.total });
+        const r = parseEmail({ subject, from, body: bodyOf(msg.payload), date });
+        if (r.txn) pending.txns.push({ ...r.txn, source: 'gmail', sourceId: id });
+        if (r.statement) pending.statements.push({ ...r.statement, sourceId: id, date });
+      } catch (e) {
+        if (!token) throw e; // signed out: stop everything
+        res.failed++;
+      }
+      res.scanned++;
+      if (onProgress) onProgress(res.scanned, res.total);
+      if (++sinceFlush >= batch) await flush();
+      await sleep(0); // let the page repaint between messages
     }
   };
-  await Promise.all([worker(), worker(), worker(), worker()]);
-  return out;
+  await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, todo.length)) }, worker));
+  await flush();
+  return res;
 }

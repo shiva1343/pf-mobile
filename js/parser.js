@@ -270,12 +270,32 @@ export function parseStatement(input, opts = {}) {
   };
 }
 
-/** Strip an HTML e-mail body down to text. */
+/** Remove <script>/<style>/<head> blocks in one linear pass (no backtracking regex). */
+function dropBlocks(html) {
+  const lower = html.toLowerCase();
+  let out = '';
+  let i = 0;
+  for (;;) {
+    const m = /<(script|style|head)\b/g;
+    m.lastIndex = i;
+    const hit = m.exec(lower);
+    if (!hit) return out + html.slice(i);
+    out += `${html.slice(i, hit.index)} `;
+    const end = lower.indexOf(`</${hit[1]}`, hit.index);
+    if (end < 0) return out; // unclosed block: drop the rest
+    const close = lower.indexOf('>', end);
+    i = close < 0 ? html.length : close + 1;
+  }
+}
+
+/**
+ * Strip an HTML e-mail body down to text. Every pattern here runs in linear time: a tag
+ * can't contain '<', so a stray '<' in text never makes a match scan to the end.
+ */
 export function htmlToText(html) {
-  return String(html || '')
-    .replace(/<(script|style|head)[\s\S]*?<\/\1>/gi, ' ')
+  return dropBlocks(String(html || ''))
     .replace(/<br\s*\/?>|<\/(p|div|tr|li|h\d)>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ')
+    .replace(/<[^<>]*>/g, ' ')
     .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&#8377;|&#x20b9;/gi, '₹')
     .replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&#39;|&apos;/gi, "'").replace(/&quot;/gi, '"')
     .replace(/&#\d+;/g, ' ');
@@ -286,14 +306,16 @@ export function htmlToText(html) {
  * each sentence-ish window that contains both an amount and a debit/credit word.
  */
 export function parseEmail({ subject = '', body = '', from = '', date = null } = {}) {
-  const text = normalize(/<[a-z][\s\S]*>/i.test(body) ? htmlToText(body) : body);
+  // Cap the work: alerts put the transaction near the top, and huge bodies are newsletters.
+  const raw = String(body || '').slice(0, 400000);
+  const text = normalize(/<[a-z][^<>]*>/i.test(raw) ? htmlToText(raw) : raw).slice(0, 20000);
   const statement = /statement/i.test(subject) ? parseStatement(`${subject}. ${text}`, { sender: from }) : null;
   if (statement) return { statement };
   const whole = parseMessage(`${text}`, { date, sender: from });
   const short = text.length < 400 ? whole : null;
   if (short) return { txn: short };
   const parts = text.split(/(?<=[.!])\s+(?=[A-Z])|\s{2,}/);
-  for (let i = 0; i < parts.length; i++) {
+  for (let i = 0; i < Math.min(parts.length, 300); i++) {
     const win = parts.slice(i, i + 3).join(' ');
     if (!new RegExp(CUR, 'i').test(parts[i]) && !/debited|credited/i.test(parts[i])) continue;
     const t = parseMessage(win, { date, sender: from });
