@@ -12,12 +12,21 @@ const K_PASSWORDS = 'pf-stmt-passwords';
 const readLS = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
 const writeLS = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
 
-export const getDetails = () => readLS(K_DETAILS, {});
+/** Card last-4s from an array or a comma/space list (older saves); digits only, unique. */
+export const normCards = (c) => [...new Set((Array.isArray(c) ? c : [c]).flatMap((x) => String(x ?? '').split(/[^\d]+/))
+  .map((x) => x.slice(-4)).filter((x) => x.length === 4))];
+export const getDetails = () => {
+  const d = readLS(K_DETAILS, {}) || {};
+  if (d.cards == null) return d;
+  const cards = normCards(d.cards);
+  if (JSON.stringify(cards) !== JSON.stringify(d.cards)) writeLS(K_DETAILS, { ...d, cards }); // migrate older saves
+  return { ...d, cards };
+};
 export function setDetails(d) {
   const clean = {
     name: String(d.name || '').trim().slice(0, 80),
     dob: /^\d{4}-\d{2}-\d{2}$/.test(d.dob || '') ? d.dob : '',
-    cards: String(Array.isArray(d.cards) ? d.cards.join(',') : d.cards || '').split(/[\s,]+/).map((c) => c.replace(/\D/g, '').slice(-4)).filter((c) => c.length === 4),
+    cards: normCards(d.cards),
     pan: String(d.pan || '').trim().toUpperCase().slice(0, 10),
     custId: String(d.custId || '').trim().slice(0, 30),
     mobile: String(d.mobile || '').replace(/\D/g, '').slice(-10),

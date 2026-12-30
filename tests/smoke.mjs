@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { readFile, mkdir } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
+const SW_VERSION = (await import('node:fs')).readFileSync(new URL('../sw.js', import.meta.url), 'utf8').match(/VERSION = '([^']+)'/)[1];
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const TYPES = { '.shortcut': 'application/octet-stream', '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.json': 'application/json' };
@@ -51,7 +52,7 @@ await step('loads and shows empty state', async () => {
 await step('service worker registers and caches shell', async () => {
   await page.waitForFunction(() => navigator.serviceWorker.controller || navigator.serviceWorker.ready, null, { timeout: 5000 });
   const keys = await page.evaluate(async () => { await navigator.serviceWorker.ready; return caches.keys(); });
-  expect(keys.includes('pf-v8'), `cache missing: ${keys}`);
+  expect(keys.includes(SW_VERSION), `cache missing: ${keys}`);
 });
 
 await step('manifest is valid', async () => {

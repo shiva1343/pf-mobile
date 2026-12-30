@@ -474,3 +474,12 @@ table.mini th, table.mini td { border: 1px solid var(--rule-soft); padding: 3px 
 .sender summary::-webkit-details-marker { display: none; }
 .sender-addr { display: block; overflow-wrap: anywhere; }
 .sender details[open] > summary { margin-bottom: 6px; }
+
+/* Card last-4 boxes (one per card; numeric keypad has no comma) */
+.cards-field { border: 0; padding: 0; margin: 0; min-width: 0; }
+.cards-field legend { padding: 0; margin-bottom: 4px; }
+.card-list { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
+.card-in { display: inline-flex; align-items: center; gap: 2px; }
+.field .card-in input { width: 5.5em; text-align: center; letter-spacing: .12em; font-variant-numeric: tabular-nums; }
+.icon-x { border: 0; background: none; color: var(--ink-2); font-size: 20px; line-height: 1; padding: 6px 8px; min-width: 32px; min-height: 32px; }
+.cards-field .btn { justify-self: start; }

@@ -49,3 +49,12 @@ test('formatOf works out the format from a typed password (format kept, not the 
   assert.equal(formatOf('nothing-like-it', ME), '');
   assert.match(describeFormat('NAME4+DDMM'), /First 4 letters.*CAPITALS.*Birth day and month/);
 });
+
+test('normCards: arrays, older comma lists, junk', async () => {
+  const { normCards } = await import('../js/gmailstmt.js');
+  assert.deepEqual(normCards(['4321', '8765']), ['4321', '8765']);
+  assert.deepEqual(normCards('4321, 8765'), ['4321', '8765']);
+  assert.deepEqual(normCards(['4321,8765', '4321', '12', '', null]), ['4321', '8765']);
+  assert.deepEqual(normCards('XXXX XXXX XXXX 4321'), ['4321']);
+  assert.deepEqual(normCards(undefined), []);
+});

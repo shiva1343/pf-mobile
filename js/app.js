@@ -1009,6 +1009,7 @@ function gmailStatementsList() {
   }).join('')}</ul>`;
 }
 
+const cardInput = (c = '') => `<span class="card-in"><input name="card" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off" placeholder="1234" aria-label="Card last 4 digits" value="${esc(c)}"><button class="icon-x" type="button" data-action="card-remove" aria-label="Remove card">×</button></span>`;
 const FORMAT_LIST = ['NAME4+DDMM', 'name4+DDMM', 'NAME4+DDMMYYYY', 'DDMMYYYY', 'DDMMYY', 'CARD4+DDMM', 'DDMMYYYY+CARD4', 'NAME4+CARD4', 'MOB5+DDMMYY', 'PAN', 'CUSTID'];
 
 /** More → Statement passwords: your details, then per bank its format and a password box. */
@@ -1040,7 +1041,10 @@ function stmtPasswordsBlock() {
     <form id="stmt-details-form" autocomplete="off">
       <label class="field">Name (as the bank has it)<input name="name" value="${esc(d.name || '')}" autocapitalize="words" spellcheck="false"></label>
       <label class="field">Date of birth<input name="dob" type="date" value="${esc(d.dob || '')}"></label>
-      <label class="field">Card last 4 digits (comma between cards)<input name="cards" inputmode="numeric" value="${esc((d.cards || []).join(', '))}"></label>
+      <fieldset class="field cards-field" data-testid="card-inputs"><legend>Card last 4 digits (one box per card)</legend>
+        <div class="card-list">${(d.cards && d.cards.length ? d.cards : ['']).map(cardInput).join('')}</div>
+        <button class="btn small ghost" type="button" data-action="card-add">+ Add card</button>
+      </fieldset>
       <label class="field">PAN (optional)<input name="pan" value="${esc(d.pan || '')}" autocapitalize="characters" spellcheck="false" maxlength="10"></label>
       <label class="field">Customer ID / CRN (optional)<input name="custId" value="${esc(d.custId || '')}" spellcheck="false"></label>
       <label class="field">Mobile number (optional)<input name="mobile" type="tel" inputmode="numeric" value="${esc(d.mobile || '')}"></label>
@@ -1186,6 +1190,16 @@ const actions = {
   'gmail-sync': () => gmailSync(),
   'stmt-retry': (el) => retryGmailStatement(el.dataset.key, '', false),
   'forget-pw': (el) => { gst.savePassword(el.dataset.sender, ''); toast('Saved password forgotten'); render(); },
+  'card-add': (el) => {
+    const list = el.closest('form').querySelector('.card-list');
+    list.insertAdjacentHTML('beforeend', cardInput());
+    list.lastElementChild.querySelector('input').focus();
+  },
+  'card-remove': (el) => {
+    const list = el.closest('.card-list');
+    if (list.children.length > 1) el.closest('.card-in').remove();
+    else list.querySelector('input').value = '';
+  },
   'forget-details': (el) => {
     if (el.dataset.armed !== '1') { el.dataset.armed = '1'; el.textContent = 'Tap again to forget'; return; }
     gst.forgetAll(); toast('Details, formats and saved passwords forgotten'); render();
@@ -1248,7 +1262,7 @@ async function onSubmit(e) {
   e.preventDefault();
   const v = Object.fromEntries(new FormData(f).entries());
   if (f.id === 'stmt-details-form') {
-    gst.setDetails(v); f.reset(); toast('Saved on this phone'); render();
+    gst.setDetails({ ...v, cards: new FormData(f).getAll('card') }); f.reset(); toast('Saved on this phone'); render();
     return;
   }
   if (f.classList.contains('stmt-unlock')) {
@@ -1315,6 +1329,7 @@ async function onSubmit(e) {
 
 let qTimer;
 function onInput(e) {
+  if (e.target.name === 'card' && /\D/.test(e.target.value)) e.target.value = e.target.value.replace(/\D/g, '').slice(0, 4);
   if (e.target.id === 'q') {
     clearTimeout(qTimer);
     qTimer = setTimeout(() => {

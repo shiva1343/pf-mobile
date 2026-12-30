@@ -124,10 +124,38 @@ w.encrypt(sys.argv[3], algorithm="RC4-128"); w.write(sys.argv[2])`, plain, locke
   await page.goto(base); await page.waitForSelector('html[data-ready="1"]');
   await page.evaluate(async () => { const m = await import('./js/gmail.js'); m._testing.setToken('fake'); });
 
+  await step('Card last-4s: older comma list migrates to one numeric box per card', async () => {
+    await page.evaluate(() => localStorage.setItem('pf-stmt-details', JSON.stringify({ name: 'Old', cards: '1111, 2222' })));
+    await page.reload(); await page.waitForSelector('html[data-ready="1"]');
+    await page.evaluate(async () => { const m = await import('./js/gmail.js'); m._testing.setToken('fake'); });
+    await page.click('.tabbar [data-view="more"]');
+    await page.waitForSelector('[data-testid="card-inputs"]');
+    const boxes = await page.$$eval('#stmt-details-form [name="card"]', (els) => els.map((e) => [e.value, e.inputMode, e.maxLength, e.pattern]));
+    expect(JSON.stringify(boxes) === JSON.stringify([['1111', 'numeric', 4, '[0-9]*'], ['2222', 'numeric', 4, '[0-9]*']]), JSON.stringify(boxes));
+    const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('pf-stmt-details')).cards);
+    expect(Array.isArray(stored) && stored.join() === '1111,2222', JSON.stringify(stored));
+    const noCommaHint = await page.textContent('[data-testid="card-inputs"]');
+    expect(!/comma/i.test(noCommaHint), noCommaHint);
+    // remove both: the last one only empties
+    await page.click('#stmt-details-form .card-in:nth-child(1) [data-action="card-remove"]');
+    await page.click('#stmt-details-form .card-in:nth-child(1) [data-action="card-remove"]');
+    const left = await page.$$eval('#stmt-details-form [name="card"]', (els) => els.map((e) => e.value));
+    expect(left.length === 1 && left[0] === '', JSON.stringify(left));
+  });
+
   await step('Statement passwords: details saved on this phone only', async () => {
+    await page.evaluate(() => localStorage.removeItem('pf-stmt-details'));
+    await page.reload(); await page.waitForSelector('html[data-ready="1"]');
+    await page.evaluate(async () => { const m = await import('./js/gmail.js'); m._testing.setToken('fake'); });
     await page.click('.tabbar [data-view="more"]');
     await page.waitForSelector('[data-testid="stmt-passwords"]');
-    for (const [k, v] of Object.entries(ME)) await page.fill(`#stmt-details-form [name="${k}"]`, v);
+    for (const [k, v] of Object.entries(ME)) if (k !== 'cards') await page.fill(`#stmt-details-form [name="${k}"]`, v);
+    const [c1, c2] = ME.cards.split(/\D+/);
+    await page.fill('#stmt-details-form .card-in:nth-child(1) [name="card"]', c1);
+    await page.click('#stmt-details-form [data-action="card-add"]');
+    const foc = await page.evaluate(() => [document.activeElement === document.querySelector('#stmt-details-form .card-in:nth-child(2) [name="card"]'), document.activeElement.outerHTML.slice(0, 120), document.querySelectorAll('#stmt-details-form [name="card"]').length]); expect(foc[0], 'new box focused ' + JSON.stringify(foc));
+    await page.keyboard.type('87a65x9'); // non-digits stripped, max 4
+    expect(await page.inputValue('#stmt-details-form .card-in:nth-child(2) [name="card"]') === c2, 'second box = ' + c2);
     await page.click('#stmt-details-form button[type="submit"]');
     const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('pf-stmt-details')));
     expect(saved.name === 'Test Kumar' && saved.dob === '1990-04-15' && saved.cards.join() === '4321,8765' && saved.pan === 'ABCDE1234F', JSON.stringify(saved));
