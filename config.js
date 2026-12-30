@@ -4,5 +4,5 @@
 window.PF_CONFIG = {
   // From Google Cloud > APIs & Services > Credentials > OAuth client ID (Web application).
   // Looks like: 1234567890-abcdefg.apps.googleusercontent.com
-  googleClientId: '',
+  googleClientId: '441975472905-8ihcnvi3l9g0gn6cu0812ib1q95hjk7m.apps.googleusercontent.com',
 };
