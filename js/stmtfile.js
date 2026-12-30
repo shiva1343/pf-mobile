@@ -40,7 +40,8 @@ async function pdfRows(bytes, password) {
   let doc;
   try {
     // The password is used for this one read and never kept.
-    doc = await lib.getDocument({ data: bytes, password: password || undefined, isEvalSupported: false, disableFontFace: true }).promise;
+    // pdf.js hands the buffer to its worker, so give it a copy (the bytes may be tried again)
+    doc = await lib.getDocument({ data: bytes.slice(), password: password || undefined, isEvalSupported: false, disableFontFace: true }).promise;
   } catch (e) {
     if (e && e.name === 'PasswordException') throw new NeedPassword(e.code === lib.PasswordResponses.INCORRECT_PASSWORD);
     throw new Error('That PDF couldn’t be opened.');
@@ -82,6 +83,23 @@ async function sheetRows(bytes) {
     if (!best || score > best.score) best = { rows, score };
   }
   return best ? best.rows : [];
+}
+
+/**
+ * PDF bytes -> rows, trying each password in turn (no password first). passwords: [string].
+ * Returns { rows, index } (index of the password that worked, -1 for none needed).
+ * Throws NeedPassword when none of them opens it. Passwords are used and dropped, never kept.
+ */
+export async function pdfRowsTrying(bytes, passwords = []) {
+  const tries = [null, ...passwords];
+  for (let i = 0; i < tries.length; i++) {
+    try {
+      return { rows: await pdfRows(bytes, tries[i]), index: i - 1 };
+    } catch (e) {
+      if (!(e && e.name === 'NeedPassword')) throw e;
+    }
+  }
+  throw new NeedPassword(passwords.length > 0);
 }
 
 /** File -> rows. Throws NeedPassword for a locked PDF. */

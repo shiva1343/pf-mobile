@@ -450,10 +450,27 @@ table.mini th, table.mini td { border: 1px solid var(--rule-soft); padding: 3px 
 .after .neg dd { color: var(--dr); }
 
 /* how "balance now" was worked out, per account */
-.bl-how { border-top: 1px solid var(--rule-soft); padding: 8px 0 2px; }
+.bl-how { border-top: 1px solid var(--rule-soft); padding: 8px 0 2px; text-align: left; color: var(--ink); }
+.bl-how:first-of-type { margin-top: 10px; }
 .bl-how > summary { list-style: none; cursor: pointer; display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; align-items: baseline; min-height: 44px; }
 .bl-how > summary::-webkit-details-marker { display: none; }
 .bl-acct { font-weight: 600; overflow-wrap: anywhere; }
 .bl-how .num { font: 600 15px/1.2 var(--serif); }
 .bl-from { grid-column: 1 / -1; font-size: 12.5px; color: var(--ink-2); text-decoration: underline dotted; text-underline-offset: 3px; }
 .bl-how[open] .bl-from { text-decoration: none; }
+
+/* statement passwords + statements from Gmail */
+.senders, .stmt-list, .fmt-words { list-style: none; padding: 0; margin: 0; }
+.sender, .stmt-item { padding: 10px 0; border-bottom: 1px solid var(--rule-soft); }
+.stmt-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.stmt-top b { overflow-wrap: anywhere; }
+.sender-form input, .stmt-unlock input[type="password"] { width: 100%; }
+.sender-form .row-btns, .stmt-unlock .btn { margin-top: 6px; }
+.check { display: flex; align-items: center; gap: 8px; margin: 6px 0; min-height: 32px; }
+.fmt-say { margin: 2px 0 6px; }
+.fmt-words li { padding: 2px 0; }
+.check input[type="checkbox"] { width: 20px; height: 20px; flex: none; margin: 0; }
+.sender summary { list-style: none; cursor: pointer; min-height: 44px; }
+.sender summary::-webkit-details-marker { display: none; }
+.sender-addr { display: block; overflow-wrap: anywhere; }
+.sender details[open] > summary { margin-bottom: 6px; }

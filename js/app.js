@@ -1,12 +1,14 @@
 // Passbook: a personal-finance PWA. All data lives in this browser's IndexedDB.
 import * as db from './db.js';
-import { parseMessage, splitMessages, isDuplicate, dedupeKey } from './parser.js';
+import { parseMessage, splitMessages, isDuplicate, dedupeKey, detectBank } from './parser.js';
 import { DEFAULT_CATEGORIES, categorize } from './categories.js';
 import { toCSV, parseCSV } from './csv.js';
 import * as gmail from './gmail.js';
 import { SAMPLE_SMS } from './samples.js';
 import { buildSummary } from './summary.js';
 import { readStatement, matchExisting, statementRowId, FIELDS, FIELD_LABELS } from './statement.js';
+import * as gst from './gmailstmt.js';
+import { TOKENS, describeFormat, hintText } from './pwhints.js';
 import { resolveAccount, findSame, mergeInto, mergeAccounts, dedupeTxns, sourceGroup } from './ledger.js';
 
 // ---------- state ----------
@@ -16,6 +18,7 @@ const S = {
   month: new Date().toISOString().slice(0, 7),
   filter: { q: '', type: 'all', cat: '', account: '' },
   lastGmailSync: 0,
+  gmailStmts: [], // statements found in Gmail: { id, attId, filename, sender, from, subject, date, month, status, detail, ... }
   gmailQuery: gmail.DEFAULT_QUERY,
   busy: false,
 };
@@ -69,6 +72,8 @@ async function load() {
   } else S.categories = categories;
   S.lastGmailSync = await db.getMeta('lastGmailSync', 0);
   S.gmailQuery = await db.getMeta('gmailQuery', gmail.DEFAULT_QUERY);
+  if (gmail.OLD_QUERIES.includes(S.gmailQuery)) S.gmailQuery = gmail.DEFAULT_QUERY;
+  S.gmailStmts = await db.getMeta('gmailStatements', []);
   if ((await db.getMeta('dataVersion', 1)) < 2) await migrate();
   rebuildIndex();
 }
@@ -565,6 +570,8 @@ function viewMore() {
       : '<p class="muted">Gmail isn’t set up yet. Put your own Google client ID in <code>config.js</code> — SETUP.md walks through it in about ten minutes.</p>'}
   </section>
 
+  ${hasId ? stmtPasswordsBlock() : ''}
+
   <section class="block" id="shortcut">
     <h2 class="block-title">Bank SMS automation</h2>
     <p class="muted">For banks that don’t email every transaction. One Shortcut passes each SMS that mentions an amount to Passbook, which keeps only real transactions. OTPs and other messages are ignored.</p>
@@ -915,6 +922,138 @@ async function markBillPaid(id) {
   render();
 }
 
+// ---------- statements from Gmail ----------
+const monthOfIso = (iso) => (iso || '').slice(0, 7);
+
+/**
+ * Download one statement PDF from Gmail, unlock it (typed password, saved one, remembered
+ * format, the e-mail's hint, common formats) and import it. Updates S.gmailStmts.
+ * mail: { id, from, subject, date, body | hint, statement }; att: { attachmentId, filename }.
+ */
+async function readGmailStatement(mail, att, { password = '', remember = false } = {}) {
+  const key = `${mail.id}:${att.attachmentId}`;
+  const prev = S.gmailStmts.find((x) => x.key === key);
+  const rec = {
+    ...(prev || {}), key, id: mail.id, attId: att.attachmentId, filename: att.filename, from: mail.from, sender: gst.senderOf(mail.from),
+    subject: String(mail.subject || '').slice(0, 120), date: mail.date, hint: (mail.hint ?? hintText(mail.body)).slice(0, 700),
+    last4: (mail.statement && mail.statement.last4) || (prev && prev.last4) || '', checkedAt: Date.now(),
+  };
+  try {
+    const bytes = await gmail.attachment(mail.id, att.attachmentId);
+    const sf = await import('./stmtfile.js');
+    const res = await gst.unlock({ from: mail.from, subject: mail.subject, body: rec.hint, statement: mail.statement || (rec.last4 ? { last4: rec.last4 } : null) }, bytes, {
+      password, accounts: S.accounts.map((a) => a.last4).filter(Boolean), readRows: sf.pdfRowsTrying,
+    });
+    if (!rec.bank) rec.bank = detectBank(`${mail.subject} ${mail.from}`) || '';
+    rec.hintFormats = res.hintFormats; rec.isCard = res.isCard; rec.last4 = rec.last4 || res.last4;
+    rec.status = res.status; rec.detail = res.detail || '';
+    if (res.status === 'ok') {
+      if (res.typed && remember) gst.savePassword(rec.sender, password);
+      if (res.format) { gst.setFormat(rec.sender, res.format); rec.format = res.format; }
+      const r = readStatement(res.rows, { fileName: att.filename, last4: rec.last4 || undefined });
+      if (!r.ok) { rec.status = 'error'; rec.detail = 'Opened, but no table of transactions was found in it.'; }
+      else {
+        r.accountType = res.isCard ? 'card' : 'bank';
+        if (!r.bank) r.bank = detectBank(`${mail.subject} ${mail.from}`) || '';
+        const out = await applyStatement(r, { last4: rec.last4 || r.last4 });
+        Object.assign(rec, { month: monthOfIso(r.to), bank: r.bank || (out.account && out.account.bank) || detectBank(`${mail.subject} ${mail.from}`) || '', added: out.added, merged: out.merged + out.already, closing: res.isCard ? null : r.closing, accountId: out.account ? out.account.id : '' });
+        rec.detail = `${out.added} new, ${out.merged + out.already} already here`;
+      }
+    } else if (res.status === 'password' && password && !res.typed) {
+      rec.detail = 'That password didn’t open it.';
+    }
+  } catch (e) {
+    rec.status = 'error'; rec.detail = (e && e.message) || 'Couldn’t download it.';
+    if (/sign-in expired/i.test(rec.detail)) rec.status = prev ? prev.status : 'error';
+  }
+  if (!rec.month) rec.month = monthOfIso(mail.date);
+  S.gmailStmts = [rec, ...S.gmailStmts.filter((x) => x.key !== key)].sort((a, b) => (b.date || '').localeCompare(a.date || '')).slice(0, 60);
+  await db.setMeta('gmailStatements', S.gmailStmts);
+  return rec;
+}
+
+async function retryGmailStatement(key, password, remember) {
+  const rec = S.gmailStmts.find((x) => x.key === key);
+  if (!rec) return;
+  S.busy = true; render();
+  try {
+    const out = await readGmailStatement({ id: rec.id, from: rec.from, subject: rec.subject, date: rec.date, hint: rec.hint, statement: rec.last4 ? { last4: rec.last4 } : null },
+      { attachmentId: rec.attId, filename: rec.filename }, { password, remember });
+    toast(out.status === 'ok' ? `Statement read: ${out.detail}` : out.status === 'password' ? 'That password didn’t open it' : out.detail);
+  } finally { S.busy = false; render(); }
+}
+
+const STMT_STATUS = { ok: ['paid', 'Read OK'], password: ['due', 'Password needed'], error: ['late', 'Couldn’t read'] };
+
+function unlockForm(rec, testid = '') {
+  return `<form class="stmt-unlock" data-key="${esc(rec.key)}"${testid ? ` data-testid="${testid}"` : ''} autocomplete="off">
+    <label class="small muted" for="pw-${esc(rec.key)}">Password for this statement</label>
+    <input id="pw-${esc(rec.key)}" name="pw" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+    <label class="check small"><input type="checkbox" name="remember"> Remember for this bank (kept on this phone only)</label>
+    <button class="btn small primary" type="submit" ${S.busy ? 'disabled' : ''}>Open</button>
+  </form>`;
+}
+
+function gmailStatementsList() {
+  if (!S.gmailStmts.length) return '';
+  return `<h3 class="sub">Statements found in Gmail</h3><ul class="stmt-list" data-testid="gmail-stmts">${S.gmailStmts.map((r) => {
+    const [cls, label] = STMT_STATUS[r.status] || STMT_STATUS.error;
+    const who = r.bank || r.sender;
+    return `<li class="stmt-item" data-status="${esc(r.status)}" data-key="${esc(r.key)}">
+      <div class="stmt-top"><span><b>${esc(who)}</b>${r.isCard ? ' card' : ''} · ${esc(r.month ? fmtMonth(r.month) : '')}</span><span class="tag ${cls}">${label}</span></div>
+      <p class="small muted stmt-subj">${esc(r.subject)}</p>
+      ${r.detail ? `<p class="small muted">${esc(r.detail)}</p>` : ''}
+      ${r.status === 'password' ? unlockForm(r, 'stmt-unlock') : ''}
+      ${r.status === 'error' ? `<button class="btn small" data-action="stmt-retry" data-key="${esc(r.key)}">Try again</button>` : ''}
+    </li>`;
+  }).join('')}</ul>`;
+}
+
+const FORMAT_LIST = ['NAME4+DDMM', 'name4+DDMM', 'NAME4+DDMMYYYY', 'DDMMYYYY', 'DDMMYY', 'CARD4+DDMM', 'DDMMYYYY+CARD4', 'NAME4+CARD4', 'MOB5+DDMMYY', 'PAN', 'CUSTID'];
+
+/** More → Statement passwords: your details, then per bank its format and a password box. */
+function stmtPasswordsBlock() {
+  const d = gst.getDetails();
+  const formats = gst.getFormats();
+  const senders = [];
+  for (const r of S.gmailStmts) if (!senders.some((x) => x.sender === r.sender)) senders.push(r); // newest per sender
+  const rows = senders.map((r) => {
+    const f = formats[r.sender] || (r.hintFormats && r.hintFormats[0]) || '';
+    const detected = !formats[r.sender] && f;
+    const [cls, label] = STMT_STATUS[r.status] || STMT_STATUS.error;
+    return `<li class="sender" data-sender="${esc(r.sender)}"><details ${r.status === 'ok' ? '' : 'open'}>
+      <summary class="stmt-top"><span><b>${esc(r.bank || r.sender)}</b>${r.isCard ? ' card' : ''}<span class="small muted sender-addr">${esc(r.sender)}${f ? ` · ${esc(f)}` : ''}</span></span><span class="tag ${cls}">${label}</span></summary>
+      <form class="sender-form" data-sender="${esc(r.sender)}" data-key="${esc(r.key)}" autocomplete="off">
+        <label class="small muted" for="fmt-${esc(r.key)}">Password format${detected ? ' (read from the bank’s e-mail)' : ''}</label>
+        <input id="fmt-${esc(r.key)}" name="format" list="fmt-list" value="${esc(f)}" placeholder="e.g. NAME4+DDMM" autocapitalize="off" spellcheck="false">
+        ${f ? `<p class="small muted fmt-say">${esc(describeFormat(f))}</p>` : ''}
+        <label class="small muted" for="spw-${esc(r.key)}">Password, to open the latest statement now (optional)</label>
+        <input id="spw-${esc(r.key)}" name="pw" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <label class="check small"><input type="checkbox" name="remember" ${gst.hasSavedPassword(r.sender) ? 'checked' : ''}> Remember the password for this bank (this phone only)</label>
+        <div class="row-btns"><button class="btn small primary" type="submit" ${S.busy ? 'disabled' : ''}>Save and read latest</button>
+        ${gst.hasSavedPassword(r.sender) ? `<button class="btn small ghost" type="button" data-action="forget-pw" data-sender="${esc(r.sender)}">Forget saved password</button>` : ''}</div>
+      </form></details></li>`;
+  }).join('');
+  return `<section class="block" id="stmt-passwords" data-testid="stmt-passwords">
+    <h2 class="block-title">Statement passwords</h2>
+    <p class="muted">Banks lock e-mailed statements with a password made from your details. Fill these in and Passbook works the password out from the bank’s e-mail. They’re saved on this phone only and never sent anywhere.</p>
+    <form id="stmt-details-form" autocomplete="off">
+      <label class="field">Name (as the bank has it)<input name="name" value="${esc(d.name || '')}" autocapitalize="words" spellcheck="false"></label>
+      <label class="field">Date of birth<input name="dob" type="date" value="${esc(d.dob || '')}"></label>
+      <label class="field">Card last 4 digits (comma between cards)<input name="cards" inputmode="numeric" value="${esc((d.cards || []).join(', '))}"></label>
+      <label class="field">PAN (optional)<input name="pan" value="${esc(d.pan || '')}" autocapitalize="characters" spellcheck="false" maxlength="10"></label>
+      <label class="field">Customer ID / CRN (optional)<input name="custId" value="${esc(d.custId || '')}" spellcheck="false"></label>
+      <label class="field">Mobile number (optional)<input name="mobile" type="tel" inputmode="numeric" value="${esc(d.mobile || '')}"></label>
+      <div class="row-btns"><button class="btn primary" type="submit">Save details</button>
+      ${gst.hasDetails(d) ? '<button class="btn ghost" type="button" data-action="forget-details">Forget all</button>' : ''}</div>
+    </form>
+    <datalist id="fmt-list">${FORMAT_LIST.map((f) => `<option value="${esc(f)}">${esc(describeFormat(f))}</option>`).join('')}</datalist>
+    <details class="small"><summary>Format words</summary><ul class="fmt-words">${Object.entries(TOKENS).map(([k, v]) => `<li><code>${esc(k)}</code> ${esc(v)}</li>`).join('')}</ul><p class="muted">Join them with +, e.g. NAME4+DDMM. Anything else is used as typed.</p></details>
+    ${rows ? `<h3 class="sub">Banks and cards</h3><ul class="senders" data-testid="senders">${rows}</ul>` : '<p class="small muted">Banks appear here after Check Gmail finds a statement.</p>'}
+    ${gmailStatementsList()}
+  </section>`;
+}
+
 function gmailStatus(text) {
   const el = $('#gmail-status');
   if (el) el.textContent = text;
@@ -924,6 +1063,7 @@ async function gmailSync() {
   S.busy = true; render();
   const btn = (t) => { const b = $('[data-action="gmail-sync"]'); if (b) b.textContent = t; };
   const totals = { added: 0, dupes: 0, bills: 0 };
+  const files = [];
   try {
     const started = Math.floor(Date.now() / 1000);
     btn('Searching…');
@@ -939,18 +1079,28 @@ async function gmailSync() {
         try { localStorage.setItem(GMAIL_CURRENT, JSON.stringify({ id, from: who, subject: subject.slice(0, 80), at: Date.now() })); } catch {}
         gmailStatus(`${done + 1}/${total} · ${who} · ${subject.slice(0, 40)} · ${id}`);
       },
-      onBatch: async ({ txns, statements }) => {
+      onBatch: async ({ txns, statements, files: found = [] }) => {
         const a = await ingest(txns, 'gmail');
         totals.added += a.added; totals.dupes += a.dupes;
         totals.bills += await ingestStatements(statements);
+        if (files.length < 40) files.push(...found);
       },
     });
+    let read = 0; let locked = 0;
+    for (let i = 0; i < files.length; i++) {
+      btn(`Statement ${i + 1} of ${files.length}…`);
+      for (const att of files[i].attachments.slice(0, 2)) {
+        const rec = await readGmailStatement(files[i], att);
+        if (rec.status === 'ok') read++; else if (rec.status === 'password') locked++;
+      }
+    }
     btn('Saving…');
     try { localStorage.removeItem(GMAIL_CURRENT); } catch {}
     S.lastGmailSync = started;
     await db.setMeta('lastGmailSync', started);
     const extra = [r.failed ? `${r.failed} couldn’t be read` : '', r.more ? 'more remain, check again' : ''].filter(Boolean).join('; ');
-    toast(`Read ${r.scanned} e-mails: ${totals.added} new, ${totals.dupes} already here${totals.bills ? `, ${totals.bills} bill${totals.bills > 1 ? 's' : ''}` : ''}${extra ? ` (${extra})` : ''}`);
+    const st = files.length ? `, ${read} statement${read === 1 ? '' : 's'} read${locked ? `, ${locked} need${locked === 1 ? 's' : ''} a password` : ''}` : '';
+    toast(`Read ${r.scanned} e-mails: ${totals.added} new, ${totals.dupes} already here${totals.bills ? `, ${totals.bills} bill${totals.bills > 1 ? 's' : ''}` : ''}${st}${extra ? ` (${extra})` : ''}`);
   } catch (e) {
     try { localStorage.removeItem(GMAIL_CURRENT); } catch {}
     toast(`${e.message || 'Gmail check failed'}${totals.added ? ` (${totals.added} saved before it stopped)` : ''}`);
@@ -1034,6 +1184,12 @@ const actions = {
     try { await navigator.clipboard.writeText(text); toast('Copied'); } catch { toast('Copy blocked; select the text instead'); }
   },
   'gmail-sync': () => gmailSync(),
+  'stmt-retry': (el) => retryGmailStatement(el.dataset.key, '', false),
+  'forget-pw': (el) => { gst.savePassword(el.dataset.sender, ''); toast('Saved password forgotten'); render(); },
+  'forget-details': (el) => {
+    if (el.dataset.armed !== '1') { el.dataset.armed = '1'; el.textContent = 'Tap again to forget'; return; }
+    gst.forgetAll(); toast('Details, formats and saved passwords forgotten'); render();
+  },
   'gmail-signout': () => { gmail.signOut(); toast('Disconnected from Gmail'); render(); },
   'gmail-query': async () => { S.gmailQuery = $('#gq').value.trim() || gmail.DEFAULT_QUERY; await db.setMeta('gmailQuery', S.gmailQuery); toast('Search saved'); },
   'gmail-query-reset': async () => { S.gmailQuery = gmail.DEFAULT_QUERY; await db.setMeta('gmailQuery', S.gmailQuery); render(); },
@@ -1072,6 +1228,7 @@ const actions = {
   erase: async (el) => {
     if (el.dataset.armed !== '1') { el.dataset.armed = '1'; el.textContent = 'Tap again to erase everything'; return; }
     for (const s of db.STORES) await db.clear(s);
+    gst.forgetAll();
     await load(); toast('All data erased'); render();
   },
 };
@@ -1090,6 +1247,22 @@ async function onSubmit(e) {
   const f = e.target;
   e.preventDefault();
   const v = Object.fromEntries(new FormData(f).entries());
+  if (f.id === 'stmt-details-form') {
+    gst.setDetails(v); f.reset(); toast('Saved on this phone'); render();
+    return;
+  }
+  if (f.classList.contains('stmt-unlock')) {
+    const pw = v.pw; f.reset();
+    await retryGmailStatement(f.dataset.key, pw, !!v.remember);
+    return;
+  }
+  if (f.classList.contains('sender-form')) {
+    const pw = v.pw; f.querySelector('[name="pw"]').value = '';
+    gst.setFormat(f.dataset.sender, (v.format || '').trim());
+    if (!v.remember) gst.savePassword(f.dataset.sender, '');
+    await retryGmailStatement(f.dataset.key, pw || '', !!v.remember);
+    return;
+  }
   if (f.id === 'stmt-pw-form') {
     const pw = v.pw; f.reset(); // don't leave it in the form
     await startStatement(STMT.file, pw);

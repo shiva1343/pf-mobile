@@ -12,7 +12,16 @@ alerts into a ledger, with categories, monthly budgets, bill reminders and a mon
   (PDF, XLS/XLSX or CSV) and it's read on the phone. Headers of HDFC, ICICI, SBI, Axis and
   Kotak statements are recognised; for others you map the columns once. Locked PDFs ask
   for the password, which is used once and never stored. Opening and closing balances come
-  from the statement, and rows already in Passbook from Gmail or SMS are skipped.
+  from the statement, and rows already in Passbook from Gmail or SMS are folded into one entry.
+- **Statements straight from Gmail:** Check Gmail also downloads statement PDFs (bank and card)
+  and opens locked ones by itself: it reads the password hint in the e-mail ("first 4 letters
+  of your name + DDMM", "Customer ID", "PAN"...) and builds the password from the details you
+  type in More → Statement passwords, falling back to common Indian bank formats. Your details,
+  the format per bank, and any password you choose to remember stay in the phone's local
+  storage only. They're never sent, logged or put in the backup.
+- **Balance now:** per account, the newest known balance (a statement's closing balance, or a
+  later "Avl bal" in an SMS or e-mail) plus every transaction after it. Accounts are matched on
+  bank + last 4 digits, and the same payment from a statement, Gmail and SMS counts once.
 - **Bank SMS, for banks that don't email:** one ready-made, signed iOS Shortcut
   (`shortcuts/Passbook-SMS.shortcut`), run by a single Message automation. It passes on
   any SMS that mentions an amount; Passbook's parser keeps only real transactions. The text
@@ -55,6 +64,9 @@ js/gmail.js           Google sign-in and Gmail fetch
 js/csv.js             CSV import/export
 js/statement.js       bank statement reader (header detection, PDF table rebuild, dedupe)
 js/stmtfile.js        opens PDF / XLS / XLSX / CSV files in the browser
+js/ledger.js          accounts by last 4 + bank, duplicate folding, balance now (pure)
+js/pwhints.js         statement password hints, formats and candidates (pure)
+js/gmailstmt.js       unlocks Gmail statement PDFs; details kept in localStorage only
 vendor/               SheetJS and pdf.js, vendored (no CDN), loaded only for statements
 js/samples.js         made-up demo messages
 tests/                parser unit tests + headless browser smoke test

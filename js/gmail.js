@@ -9,7 +9,11 @@ const API = 'https://gmail.googleapis.com/gmail/v1/users/me';
 const SCOPE = 'https://www.googleapis.com/auth/gmail.readonly';
 
 export const DEFAULT_QUERY =
-  '(debited OR credited OR spent OR "transaction alert" OR "UPI txn" OR "card statement" OR "statement for") -category:promotions -category:social';
+  '(debited OR credited OR spent OR "transaction alert" OR "UPI txn" OR "card statement" OR "statement for" OR (statement has:attachment filename:pdf)) -category:promotions -category:social';
+/** Earlier default searches: a saved search equal to one of these is moved to the new one. */
+export const OLD_QUERIES = [
+  '(debited OR credited OR spent OR "transaction alert" OR "UPI txn" OR "card statement" OR "statement for") -category:promotions -category:social',
+];
 
 let token = null;
 let tokenExpiry = 0;
@@ -115,6 +119,31 @@ function bodyOf(payload) {
   return text.slice(0, 20000);
 }
 
+/** PDF attachments in a message: [{ attachmentId, filename, size }]. */
+export function pdfAttachments(payload) {
+  const out = [];
+  const walk = (p) => {
+    if (!p) return;
+    const name = p.filename || '';
+    if (p.body && p.body.attachmentId && (/\.pdf$/i.test(name) || p.mimeType === 'application/pdf')) {
+      out.push({ attachmentId: p.body.attachmentId, filename: name || 'statement.pdf', size: p.body.size || 0 });
+    }
+    (p.parts || []).forEach(walk);
+  };
+  walk(payload);
+  return out;
+}
+
+const STATEMENT_MAIL = /\bstatement\b|\be-?statement\b/i;
+
+/** Download one attachment's bytes (users.messages.attachments.get). */
+export async function attachment(messageId, attachmentId) {
+  if (!isSignedIn()) await signIn();
+  const r = await api(`/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`);
+  const s = atob(String(r.data || '').replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(s, (c) => c.charCodeAt(0));
+}
+
 const header = (payload, name) =>
   ((payload.headers || []).find((h) => h.name.toLowerCase() === name) || {}).value || '';
 
@@ -145,14 +174,14 @@ export async function fetchAlerts({ query = DEFAULT_QUERY, afterEpoch = 0, max =
   if (ids.length > max) more = true;
   const todo = ids.slice(0, max).filter((id) => !skip.has(id));
   const res = { scanned: 0, failed: 0, skipped: Math.min(ids.length, max) - todo.length, total: todo.length, more };
-  let pending = { txns: [], statements: [] };
+  let pending = { txns: [], statements: [], files: [] };
   let sinceFlush = 0;
   let flushing = Promise.resolve();
   const flush = () => {
     const chunk = pending;
-    pending = { txns: [], statements: [] };
+    pending = { txns: [], statements: [], files: [] };
     sinceFlush = 0;
-    if (onBatch && (chunk.txns.length || chunk.statements.length)) flushing = flushing.then(() => onBatch(chunk));
+    if (onBatch && (chunk.txns.length || chunk.statements.length || chunk.files.length)) flushing = flushing.then(() => onBatch(chunk));
     return flushing;
   };
   const queue = todo.slice();
@@ -165,7 +194,11 @@ export async function fetchAlerts({ query = DEFAULT_QUERY, afterEpoch = 0, max =
         const subject = header(msg.payload, 'subject');
         const from = header(msg.payload, 'from');
         if (onStart) onStart({ id, from, subject, done: res.scanned, total: res.total });
-        const r = parseEmail({ subject, from, body: bodyOf(msg.payload), date });
+        const body = bodyOf(msg.payload);
+        const r = parseEmail({ subject, from, body, date });
+        // statement e-mails with a PDF: read on the phone afterwards (statement importer)
+        const pdfs = STATEMENT_MAIL.test(subject) || STATEMENT_MAIL.test(body.slice(0, 2000)) ? pdfAttachments(msg.payload) : [];
+        if (pdfs.length) pending.files.push({ id, from, subject, date, at: Number(msg.internalDate) || 0, body: body.slice(0, 6000), attachments: pdfs, statement: r.statement || null });
         if (r.txn) pending.txns.push({ ...r.txn, source: 'gmail', sourceId: id, at: Number(msg.internalDate) || null });
         if (r.statement) pending.statements.push({ ...r.statement, sourceId: id, date });
       } catch (e) {
