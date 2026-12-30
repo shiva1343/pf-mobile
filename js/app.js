@@ -796,7 +796,7 @@ async function boot() {
   await handleFragment();
   db.persist();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(() => {});
   }
   document.documentElement.dataset.ready = '1';
 }

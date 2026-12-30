@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test tests/parser.test.mjs tests/shortcut.test.mjs",
-    "smoke": "node tests/smoke.mjs",
+    "smoke": "node tests/smoke.mjs && node tests/sw-cache.mjs",
     "serve": "python3 -m http.server 8787"
   },
   "devDependencies": {
