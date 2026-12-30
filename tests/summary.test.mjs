@@ -96,3 +96,30 @@ test('no data: everything zero, no crash', () => {
   assert.equal(s.ledger.current.left, 0);
   assert.equal(s.cards.length, 0);
 });
+
+test('position: balance now, dues left this month (overdue marked), left after, after daily', () => {
+  const d = data();
+  d.accounts[0].balance = 30000; d.accounts[0].balanceDate = '2024-12-08';
+  d.accounts.push({ id: 'sbi-3333', type: 'bank', last4: '3333', balance: 5000, balanceDate: '2024-12-07' });
+  d.accounts.push({ id: 'card-limit', type: 'card', last4: '9999', balance: 90000, balanceKind: 'limit' });
+  d.txns = d.txns.filter((t) => t.category !== 'transfer'); // card bill (due 8 Dec) not paid
+  const p = buildSummary(d, '2024-12', '2024-12-10').position;
+  assert.equal(p.balance, 35000);
+  assert.equal(p.accounts, 2);
+  assert.equal(p.asOf, '2024-12-07');
+  const names = p.dues.map((x) => x.name);
+  assert.ok(names.includes('Groww') && names.includes('Post office RD'), names.join(','));
+  const cardDue = p.dues.find((x) => x.kind === 'card');
+  assert.equal(cardDue.amount, 9000);
+  assert.equal(cardDue.overdue, true);
+  assert.equal(p.dues.find((x) => x.name === 'Post office RD').overdue, false);
+  assert.equal(p.afterDues, Math.round((35000 - p.pending) * 100) / 100);
+  assert.ok(p.restDaily > 0 && p.afterDaily < p.afterDues);
+});
+
+test('position without any known balance', () => {
+  const p = buildSummary(data(), '2024-12', '2024-12-10').position;
+  assert.equal(p.balance, null);
+  assert.equal(p.afterDues, null);
+  assert.ok(p.pending > 0);
+});

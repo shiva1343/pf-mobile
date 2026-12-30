@@ -164,7 +164,7 @@ function monthCash(data, m, cards, regularKeys = null) {
  * Everything the summary screen needs for month m (normally the current month).
  * data: { txns, accounts, bills, catOf }.
  */
-export function buildSummary(data, m) {
+export function buildSummary(data, m, today = null) {
   const cards = cardSummaries(data);
   const cur = monthCash(data, m, cards);
   const next = shift(m, 1);
@@ -193,10 +193,46 @@ export function buildSummary(data, m) {
     next: { income: nextIn, regular: nextRegTotal, daily: nextDaily, cards: nextCard, projected: true },
   };
   for (const k of ['current', 'next']) { const l = ledger[k]; l.left = r2(l.income - l.regular - l.daily - l.cards); }
+  const position = cashPosition(data, m, cur, cards, nextDaily, today);
   return {
-    month: m, next, ledger, cards, unbilled,
+    month: m, next, ledger, cards, unbilled, position,
     regular: { items: cur.reg.items, paid: cur.regPaid, due: cur.regDue },
     nextRegular: nextReg,
     daily: { groups: cur.daily, total: cur.dailyAll },
+  };
+}
+
+/**
+ * Where you stand right now: bank balance, what's still to pay this month (regular items and
+ * card bills, overdue ones included), and what's left after paying them, and after the usual
+ * daily spending for the rest of the month.
+ */
+function cashPosition(data, m, cur, cards, avgDaily, today) {
+  const now = today || new Date().toISOString().slice(0, 10);
+  const banks = (data.accounts || []).filter((a) => a.type !== 'card' && a.balance != null && a.balanceKind !== 'limit');
+  const balance = banks.length ? r2(banks.reduce((s, a) => s + Number(a.balance || 0), 0)) : null;
+  const asOf = banks.map((a) => a.balanceDate).filter(Boolean).sort()[0] || null;
+  const dues = [];
+  for (const i of cur.reg.items) if (i.status === 'due') dues.push({ name: i.name, amount: i.amount, dueDate: i.dueDate, kind: 'regular', category: i.category });
+  const end = `${m}-${String(lastDay(m)).padStart(2, '0')}`;
+  for (const c of cards) {
+    const st = c.statement;
+    if (!st || st.status === 'paid' || st.dueDate > end) continue;
+    const left = r2(Math.max(0, st.amount - (st.paidAmt || 0)));
+    if (left > 0) dues.push({ name: `${c.name} card bill`, amount: left, dueDate: st.dueDate, kind: 'card', minDue: st.minDue, billId: st.billId });
+  }
+  dues.forEach((d) => { d.overdue = d.dueDate < now; });
+  dues.sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+  const pending = r2(dues.reduce((s, d) => s + d.amount, 0));
+  // Daily spending still to come this month, at the usual pace.
+  const dim = lastDay(m);
+  const daysLeft = ym(now) === m ? Math.max(0, dim - Number(now.slice(8, 10))) : ym(now) < m ? dim : 0;
+  const elapsed = dim - daysLeft;
+  const pace = avgDaily ? avgDaily / dim : (elapsed ? cur.dailyCash / elapsed : 0);
+  const restDaily = r2(pace * daysLeft);
+  return {
+    balance, asOf, accounts: banks.length, dues, pending,
+    afterDues: balance == null ? null : r2(balance - pending),
+    restDaily, afterDaily: balance == null ? null : r2(balance - pending - restDaily),
   };
 }

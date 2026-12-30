@@ -77,6 +77,17 @@ try {
   }, { txns, accounts, bills });
   await page.reload(); await page.waitForSelector('html[data-ready="1"]');
 
+  await step('first thing: balance now, still to pay (overdue marked), left after', async () => {
+    const first = await page.$eval('#view', (v) => v.querySelector('.monthbar').nextElementSibling.dataset.testid);
+    expect(first === 'position', `first block: ${first}`);
+    const top = await page.textContent('[data-testid="position"]');
+    expect(/Balance now/.test(top) && /₹42,000/.test(top), top);
+    const d = await page.textContent('[data-testid="dues"]');
+    expect(/Still to pay/.test(d) && /Groww/.test(d) && /Post office RD/.test(d) && /Left after these are paid/.test(d), d);
+    expect(/overdue/.test(d), `no overdue mark: ${d}`);
+    expect(/After usual daily spending/.test(d), d);
+  });
+
   await step('ledger shows this month and next month, with money in and a Left total', async () => {
     const t = await page.textContent('[data-testid="month-ledger"]');
     expect(/Money in/.test(t) && /Regular payments/.test(t) && /Daily spend/.test(t) && /Card bills/.test(t) && /Left/.test(t), t);

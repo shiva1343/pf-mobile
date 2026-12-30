@@ -265,22 +265,14 @@ function stmtPicker(label, cls = 'btn') {
 
 function viewHome() {
   if (!S.txns.length) return monthBar() + emptyState() + installHint();
-  const sm = buildSummary({ txns: S.txns, accounts: S.accounts, bills: S.bills, catOf: cat }, S.month);
-  const L = sm.ledger;
-  const out = L.current.regular + L.current.daily + L.current.cards;
-  const pct = L.current.income > 0 ? Math.min(100, Math.round((out / L.current.income) * 100)) : (out > 0 ? 100 : 0);
+  const sm = buildSummary({ txns: S.txns, accounts: S.accounts, bills: S.bills, catOf: cat }, S.month, today());
   const s = summary(S.month);
   const budgets = S.budgets.filter((b) => b.amount > 0).map((b) => ({ ...b, spent: s.byCat.get(b.id) || 0 }))
     .sort((a, b) => b.spent / b.amount - a.spent / a.amount);
   const recent = S.txns.slice().sort(byDateDesc).slice(0, 5);
-  const noIncome = L.current.income <= 0;
 
   return `${monthBar()}
-  <section class="balance-line" aria-label="Month summary">
-    <p class="bl-label">${noIncome ? 'Paid out so far' : L.current.left >= 0 ? 'Left this month' : 'Short this month'}</p>
-    <p class="bl-amount ${!noIncome && L.current.left < 0 ? 'neg' : ''}">${moneyRound(noIncome ? out : Math.abs(L.current.left))}</p>
-    <div class="bl-meter" role="img" aria-label="${pct}% of money in is spent or due"><span data-w="${pct}"></span></div>
-  </section>
+  ${positionBlock(sm)}
 
   ${monthLedger(sm)}
   ${cardsFold(sm)}
@@ -298,6 +290,31 @@ function viewHome() {
     ${ledger(recent, { grouped: false })}
   </section>
   ${installHint()}`;
+}
+
+/** First thing on Home: balance now, what's still to pay this month, and what's left after. */
+function positionBlock(sm) {
+  const p = sm.position;
+  const known = p.balance != null;
+  const rows = p.dues.map((d) => {
+    const dd = daysUntil(d.dueDate);
+    const when = d.overdue ? `<span class="tag late">${-dd} day${dd === -1 ? '' : 's'} overdue</span>` : `<span class="due-when">${dd === 0 ? 'today' : esc(fmtDay(d.dueDate))}</span>`;
+    return `<li class="due-row${d.overdue ? ' overdue' : ''}"><span class="due-name">${esc(d.name)}${when}</span><span class="num">−${moneyRound(d.amount)}</span></li>`;
+  }).join('');
+  return `<section class="balance-line position" aria-label="Where you stand" data-testid="position">
+    <p class="bl-label">Balance now</p>
+    ${known ? `<p class="bl-amount plain ${p.balance < 0 ? 'neg' : ''}">${signed(p.balance)}</p>
+      <p class="small muted">${p.accounts === 1 ? 'In your bank account' : `Across ${p.accounts} bank accounts`}${p.asOf ? `, as of ${esc(fmtDay(p.asOf))}` : ''}</p>`
+      : `<p class="bl-unknown">Not known yet</p><p class="small muted">Import a bank statement, or let a bank SMS or e-mail that shows your balance come in.</p>`}
+  </section>
+  <section class="block dues" data-testid="dues">
+    <div class="block-head"><h2 class="block-title">Still to pay in ${esc(monthShort(sm.month))}</h2><span class="num dues-total">${moneyRound(p.pending)}</span></div>
+    ${p.dues.length ? `<ul class="due-list">${rows}</ul>` : '<p class="muted">Nothing left to pay this month.</p>'}
+    ${known ? `<dl class="after">
+      <div class="after-main ${p.afterDues < 0 ? 'neg' : ''}"><dt>Left after these are paid</dt><dd class="num">${signed(p.afterDues)}</dd></div>
+      ${p.restDaily > 0 ? `<div class="after-daily ${p.afterDaily < 0 ? 'neg' : ''}"><dt>After usual daily spending<span class="ml-sub">about ${moneyRound(p.restDaily)} more this month</span></dt><dd class="num">≈ ${signed(p.afterDaily)}</dd></div>` : ''}
+    </dl>` : ''}
+  </section>`;
 }
 
 const monthShort = (m) => new Date(`${m}-01T00:00:00`).toLocaleDateString('en-IN', { month: 'long' });
