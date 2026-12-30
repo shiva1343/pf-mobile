@@ -1,0 +1,793 @@
+// Passbook: a personal-finance PWA. All data lives in this browser's IndexedDB.
+import * as db from './db.js';
+import { parseMessage, splitMessages, isDuplicate, dedupeKey } from './parser.js';
+import { DEFAULT_CATEGORIES, categorize } from './categories.js';
+import { toCSV, parseCSV } from './csv.js';
+import * as gmail from './gmail.js';
+import { SAMPLE_SMS } from './samples.js';
+
+// ---------- state ----------
+const S = {
+  txns: [], accounts: [], categories: [], rules: [], budgets: [], bills: [],
+  view: 'home',
+  month: new Date().toISOString().slice(0, 7),
+  filter: { q: '', type: 'all', cat: '', account: '' },
+  lastGmailSync: 0,
+  gmailQuery: gmail.DEFAULT_QUERY,
+  busy: false,
+};
+let dupIndex = new Map();
+
+const $ = (sel, el = document) => el.querySelector(sel);
+const app = () => $('#view');
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+const today = () => localISO(new Date());
+function localISO(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+const inr0 = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 });
+const inr2 = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const money = (n) => (Math.round(n) === Number(n) ? inr0 : inr2).format(n || 0);
+const moneyRound = (n) => inr0.format(Math.round(n || 0));
+
+function fmtDay(iso) {
+  const d = new Date(`${iso}T00:00:00`);
+  return d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' });
+}
+function fmtMonth(ym) {
+  const d = new Date(`${ym}-01T00:00:00`);
+  return d.toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
+}
+function shiftMonth(ym, n) {
+  const [y, m] = ym.split('-').map(Number);
+  const d = new Date(y, m - 1 + n, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+function addMonths(iso, n) {
+  const [y, m, d] = iso.split('-').map(Number);
+  const last = new Date(y, m - 1 + n + 1, 0).getDate();
+  return localISO(new Date(y, m - 1 + n, Math.min(d, last)));
+}
+const daysUntil = (iso) => Math.round((new Date(`${iso}T00:00:00`) - new Date(`${today()}T00:00:00`)) / 86400000);
+
+const cat = (id) => S.categories.find((c) => c.id === id) || { id: 'other', name: 'Other', color: '#6B7280' };
+const acct = (id) => S.accounts.find((a) => a.id === id);
+
+// ---------- loading ----------
+async function load() {
+  const [txns, accounts, categories, rules, budgets, bills] = await Promise.all(
+    ['txns', 'accounts', 'categories', 'rules', 'budgets', 'bills'].map(db.getAll));
+  S.txns = txns; S.accounts = accounts; S.rules = rules; S.budgets = budgets; S.bills = bills;
+  if (!categories.length) {
+    await db.putMany('categories', DEFAULT_CATEGORIES);
+    S.categories = DEFAULT_CATEGORIES.slice();
+  } else S.categories = categories;
+  S.lastGmailSync = await db.getMeta('lastGmailSync', 0);
+  S.gmailQuery = await db.getMeta('gmailQuery', gmail.DEFAULT_QUERY);
+  rebuildIndex();
+}
+
+function rebuildIndex() {
+  dupIndex = new Map();
+  for (const t of S.txns) indexTxn(t);
+}
+function indexTxn(t) {
+  const k = dedupeKey(t);
+  if (!dupIndex.has(k)) dupIndex.set(k, []);
+  dupIndex.get(k).push(t);
+  if (t.ref) {
+    const rk = `ref:${t.ref}`;
+    if (!dupIndex.has(rk)) dupIndex.set(rk, []);
+    dupIndex.get(rk).push(t);
+  }
+}
+function findDuplicate(t) {
+  const pool = [...(dupIndex.get(dedupeKey(t)) || []), ...(t.ref ? dupIndex.get(`ref:${t.ref}`) || [] : [])];
+  return pool.find((o) => isDuplicate(o, t));
+}
+
+// ---------- ingest ----------
+function accountFor(p) {
+  if (!p.last4 && !p.bank) return null;
+  const id = `${(p.bank || 'acct').toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${p.last4 || p.accountType}`;
+  let a = acct(id);
+  if (!a) {
+    const kind = p.accountType || 'bank';
+    a = {
+      id, bank: p.bank || '', last4: p.last4 || '', type: kind,
+      name: `${p.bank || (kind === 'card' ? 'Card' : 'Account')}${p.last4 ? ` ••${p.last4}` : kind === 'wallet' ? ' wallet' : ''}`,
+      balance: null, balanceDate: null,
+    };
+    S.accounts.push(a);
+    a._new = true;
+  }
+  if (p.balance != null && (!a.balanceDate || (p.date || '') >= a.balanceDate)) {
+    a.balance = p.balance; a.balanceDate = p.date; a.balanceKind = p.balanceKind; a._dirty = true;
+  }
+  return a;
+}
+
+/** Add parsed transactions. Returns {added, dupes}. */
+async function ingest(parsed, source) {
+  const fresh = [];
+  let dupes = 0;
+  for (const p of parsed) {
+    if (!p || !p.amount) continue;
+    const t = {
+      id: uid(), date: p.date || today(), type: p.type, amount: Math.round(p.amount * 100) / 100,
+      merchant: p.merchant || '', last4: p.last4 || '', bank: p.bank || '', channel: p.channel || '',
+      ref: p.ref || '', balance: p.balance ?? null, note: p.note || '',
+      raw: (p.raw || '').slice(0, 600), source: p.source || source, createdAt: Date.now(),
+    };
+    if (findDuplicate(t)) { dupes++; continue; }
+    const a = p.accountId ? acct(p.accountId) : accountFor({ ...p, date: t.date });
+    t.accountId = a ? a.id : '';
+    t.category = p.category || categorize(t, S.rules);
+    S.txns.push(t);
+    indexTxn(t);
+    fresh.push(t);
+  }
+  const touched = S.accounts.filter((a) => a._new || a._dirty);
+  touched.forEach((a) => { delete a._new; delete a._dirty; });
+  if (touched.length) await db.putMany('accounts', touched);
+  if (fresh.length) await db.putMany('txns', fresh);
+  return { added: fresh.length, dupes, txns: fresh };
+}
+
+async function ingestText(text, source) {
+  const msgs = splitMessages(text);
+  const parsed = msgs.map((m) => parseMessage(m, { date: today() })).filter(Boolean);
+  const r = await ingest(parsed, source);
+  r.skipped = msgs.length - parsed.length;
+  return r;
+}
+
+async function ingestStatements(list) {
+  let n = 0;
+  for (const st of list) {
+    if (!st.amountDue || !st.dueDate) continue;
+    const id = `card-${(st.bank || 'card').toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${st.last4 || 'x'}`;
+    const prev = S.bills.find((b) => b.id === id);
+    if (prev && prev.dueDate >= st.dueDate && prev.amount === st.amountDue) continue;
+    const bill = {
+      ...(prev || {}), id, name: `${st.bank || 'Card'}${st.last4 ? ` ••${st.last4}` : ''} bill`,
+      amount: st.amountDue, minDue: st.minDue, dueDate: st.dueDate, repeat: 'once', category: 'transfer',
+      fromStatement: true, paid: false,
+    };
+    S.bills = S.bills.filter((b) => b.id !== id).concat(bill);
+    await db.put('bills', bill);
+    n++;
+  }
+  return n;
+}
+
+// ---------- URL fragment intake (iOS Shortcut) ----------
+async function handleFragment() {
+  const h = location.hash.slice(1);
+  if (!h) return;
+  const params = new URLSearchParams(h);
+  const text = params.get('sms') || params.get('text');
+  // Clear the fragment right away so a reload doesn't re-import and the text
+  // doesn't linger in history.
+  history.replaceState(null, '', location.pathname + location.search);
+  if (!text) return;
+  const r = await ingestText(text, 'shortcut');
+  if (r.added) toast(`Added ${r.added} transaction${r.added > 1 ? 's' : ''} from SMS`);
+  else if (r.dupes) toast('Already recorded this one');
+  else toast('That message didn’t look like a transaction');
+  render();
+}
+
+// ---------- summaries ----------
+function monthTxns(ym) { return S.txns.filter((t) => t.date.startsWith(ym)); }
+
+function summary(ym) {
+  let income = 0; let spend = 0;
+  const byCat = new Map();
+  for (const t of monthTxns(ym)) {
+    const c = cat(t.category);
+    if (c.excluded) continue;
+    const signed = t.type === 'debit' ? t.amount : -t.amount;
+    if (c.income) { income -= signed; continue; }
+    spend += signed;
+    byCat.set(c.id, (byCat.get(c.id) || 0) + signed);
+  }
+  return { income, spend, left: income - spend, byCat };
+}
+
+// ---------- rendering ----------
+function render() {
+  document.querySelectorAll('.tabbar [data-view]').forEach((b) => b.setAttribute('aria-current', b.dataset.view === S.view ? 'page' : 'false'));
+  const v = { home: viewHome, activity: viewActivity, plan: viewPlan, more: viewMore }[S.view] || viewHome;
+  app().innerHTML = v();
+  app().querySelectorAll('[data-w]').forEach((el) => { el.style.width = `${el.dataset.w}%`; });
+  app().querySelectorAll('[data-color]').forEach((el) => { el.style.setProperty('--c', el.dataset.color); });
+  app().dataset.view = S.view;
+}
+
+function monthBar() {
+  const isNow = S.month === today().slice(0, 7);
+  return `<div class="monthbar">
+    <button class="icon-btn" data-action="month" data-n="-1" aria-label="Previous month">‹</button>
+    <h1 class="month-title">${esc(fmtMonth(S.month))}</h1>
+    <button class="icon-btn" data-action="month" data-n="1" aria-label="Next month" ${isNow ? 'disabled' : ''}>›</button>
+  </div>`;
+}
+
+function emptyState() {
+  return `<section class="empty">
+    <h2>Your passbook is empty</h2>
+    <p>Bring in transactions from your bank messages. Everything stays on this phone.</p>
+    <div class="stack">
+      <button class="btn primary" data-action="open-add">Paste bank SMS</button>
+      <button class="btn" data-action="go" data-view="more" data-anchor="gmail">Connect Gmail</button>
+      <button class="btn" data-action="go" data-view="more" data-anchor="shortcut">Set up the SMS Shortcut</button>
+      <button class="btn ghost" data-action="load-samples">Try it with sample data</button>
+    </div>
+  </section>`;
+}
+
+function viewHome() {
+  if (!S.txns.length) return monthBar() + emptyState() + installHint();
+  const s = summary(S.month);
+  const pct = s.income > 0 ? Math.min(100, Math.round((s.spend / s.income) * 100)) : (s.spend > 0 ? 100 : 0);
+  const due = S.bills.filter((b) => !b.paid && daysUntil(b.dueDate) <= 7).sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+  const budgets = S.budgets.filter((b) => b.amount > 0).map((b) => ({ ...b, spent: s.byCat.get(b.id) || 0 }))
+    .sort((a, b) => b.spent / b.amount - a.spent / a.amount);
+  const unbudgeted = [...s.byCat.entries()].filter(([id, v]) => v > 0 && !budgets.find((b) => b.id === id))
+    .sort((a, b) => b[1] - a[1]).slice(0, 5);
+  const recent = S.txns.slice().sort(byDateDesc).slice(0, 5);
+
+  return `${monthBar()}
+  <section class="balance-line" aria-label="Month summary">
+    <p class="bl-label">${s.income <= 0 ? 'Spent so far' : s.left >= 0 ? 'Left over' : 'Overspent'}</p>
+    <p class="bl-amount ${s.income > 0 && s.left < 0 ? 'neg' : ''}">${moneyRound(s.income <= 0 ? s.spend : Math.abs(s.left))}</p>
+    <div class="bl-meter" role="img" aria-label="Spent ${pct}% of income"><span data-w="${pct}"></span></div>
+    <dl class="bl-rows">
+      <div><dt>Income</dt><dd class="cr">${moneyRound(s.income)}</dd></div>
+      <div><dt>Spent</dt><dd class="dr">${moneyRound(s.spend)}</dd></div>
+    </dl>
+  </section>
+
+  ${due.length ? `<section class="block">
+    <h2 class="block-title">Due soon</h2>
+    <ul class="bills">${due.map(billRow).join('')}</ul>
+  </section>` : ''}
+
+  <section class="block">
+    <div class="block-head"><h2 class="block-title">Budgets</h2><button class="link" data-action="go" data-view="plan">Edit</button></div>
+    ${budgets.length ? `<ul class="budgets">${budgets.map(budgetRow).join('')}</ul>`
+      : '<p class="muted">Set a monthly limit for a category in Plan to track it here.</p>'}
+    ${unbudgeted.length ? `<h3 class="sub">Other spending</h3><ul class="catlist">${unbudgeted.map(([id, v]) => `
+      <li><span class="dot" data-color="${esc(cat(id).color)}"></span><span>${esc(cat(id).name)}</span><span class="num">${moneyRound(v)}</span></li>`).join('')}</ul>` : ''}
+  </section>
+
+  <section class="block">
+    <div class="block-head"><h2 class="block-title">Latest entries</h2><button class="link" data-action="go" data-view="activity">All</button></div>
+    ${ledger(recent, { grouped: false })}
+  </section>
+  ${installHint()}`;
+}
+
+function budgetRow(b) {
+  const c = cat(b.id);
+  const pct = Math.round((b.spent / b.amount) * 100);
+  const state = pct >= 100 ? 'over' : pct >= 80 ? 'near' : '';
+  return `<li class="budget ${state}">
+    <div class="budget-top"><span class="dot" data-color="${esc(c.color)}"></span><span class="bname">${esc(c.name)}</span>
+      <span class="num">${moneyRound(b.spent)} <span class="muted">of ${moneyRound(b.amount)}</span></span></div>
+    <div class="meter"><span data-w="${Math.min(100, Math.max(0, pct))}"></span></div>
+    <p class="budget-note">${pct >= 100 ? `${moneyRound(b.spent - b.amount)} over` : `${moneyRound(b.amount - b.spent)} left`}</p>
+  </li>`;
+}
+
+function billRow(b) {
+  const d = daysUntil(b.dueDate);
+  const when = d < 0 ? `${-d} day${d === -1 ? '' : 's'} overdue` : d === 0 ? 'Due today' : d === 1 ? 'Due tomorrow' : `Due in ${d} days · ${fmtDay(b.dueDate)}`;
+  return `<li class="bill ${d < 0 ? 'overdue' : d <= 2 ? 'soon' : ''}">
+    <div><p class="bill-name">${esc(b.name)}</p><p class="bill-when">${esc(when)}</p></div>
+    <span class="num">${money(b.amount)}</span>
+    <button class="btn small" data-action="bill-paid" data-id="${esc(b.id)}">Mark paid</button>
+  </li>`;
+}
+
+const byDateDesc = (a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt;
+
+function ledger(list, { grouped = true } = {}) {
+  if (!list.length) return '<p class="muted pad">No entries match.</p>';
+  let html = '<div class="ledger" role="list"><div class="ledger-head" aria-hidden="true"><span>Particulars</span><span>Dr</span><span>Cr</span></div>';
+  let lastDay = '';
+  for (const t of list) {
+    if (grouped && t.date !== lastDay) {
+      html += `<div class="ledger-day" role="presentation">${esc(fmtDay(t.date))}</div>`;
+      lastDay = t.date;
+    }
+    const c = cat(t.category);
+    const a = acct(t.accountId);
+    html += `<button class="entry" role="listitem" data-action="edit" data-id="${esc(t.id)}">
+      <span class="part"><span class="m">${esc(t.merchant || (t.type === 'credit' ? 'Money received' : 'Payment'))}</span>
+        <span class="meta"><span class="dot" data-color="${esc(c.color)}"></span>${esc(c.name)}${a ? ` <span class="sep">/</span> ${esc(a.name)}` : ''}${grouped ? '' : ` <span class="sep">/</span> ${esc(fmtDay(t.date))}`}</span></span>
+      <span class="num dr">${t.type === 'debit' ? money(t.amount) : ''}</span>
+      <span class="num cr">${t.type === 'credit' ? money(t.amount) : ''}</span>
+    </button>`;
+  }
+  return `${html}</div>`;
+}
+
+function filtered() {
+  const f = S.filter;
+  const q = f.q.trim().toLowerCase();
+  return S.txns.filter((t) => {
+    if (f.type !== 'all' && t.type !== f.type) return false;
+    if (f.cat && t.category !== f.cat) return false;
+    if (f.account && t.accountId !== f.account) return false;
+    if (!f.q && !f.cat && !f.account && !t.date.startsWith(S.month)) return false;
+    if (q) {
+      const hay = `${t.merchant} ${t.note} ${cat(t.category).name} ${t.amount} ${t.raw}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  }).sort(byDateDesc);
+}
+
+function results(list = filtered()) {
+  const total = list.reduce((acc, t) => acc + (t.type === 'debit' ? -t.amount : t.amount), 0);
+  return `<p class="count muted">${list.length} entr${list.length === 1 ? 'y' : 'ies'}, net ${total < 0 ? '−' : '+'}${moneyRound(Math.abs(total))}</p>${ledger(list)}`;
+}
+
+function viewActivity() {
+  const f = S.filter;
+  const searching = f.q || f.cat || f.account;
+  return `${searching ? '<div class="monthbar"><h1 class="month-title">All months</h1></div>' : monthBar()}
+  <div class="filters">
+    <input type="search" id="q" placeholder="Search merchant, note, amount" value="${esc(f.q)}" autocomplete="off" enterkeyhint="search" aria-label="Search">
+    <div class="seg" role="group" aria-label="Type">
+      ${[['all', 'All'], ['debit', 'Spent'], ['credit', 'Received']].map(([v, l]) => `<button data-action="ftype" data-v="${v}" aria-pressed="${f.type === v}">${l}</button>`).join('')}
+    </div>
+    <div class="selects">
+      <select id="fcat" aria-label="Category"><option value="">Any category</option>${S.categories.map((c) => `<option value="${esc(c.id)}" ${f.cat === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
+      <select id="facct" aria-label="Account"><option value="">Any account</option>${S.accounts.map((a) => `<option value="${esc(a.id)}" ${f.account === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select>
+    </div>
+  </div>
+  <div id="results">${results()}</div>
+  <button class="fab" data-action="open-add" aria-label="Add transactions">+</button>`;
+}
+
+function viewPlan() {
+  const s = summary(S.month);
+  const spendCats = S.categories.filter((c) => !c.income && !c.excluded);
+  const bills = S.bills.slice().sort((a, b) => (a.paid - b.paid) || a.dueDate.localeCompare(b.dueDate));
+  return `<div class="monthbar"><h1 class="month-title">Plan</h1></div>
+  <section class="block">
+    <h2 class="block-title">Monthly budgets</h2>
+    <p class="muted">Leave blank for no limit. Spent figures are for ${esc(fmtMonth(S.month))}.</p>
+    <ul class="budget-edit">${spendCats.map((c) => {
+      const b = S.budgets.find((x) => x.id === c.id);
+      return `<li><label for="b-${esc(c.id)}"><span class="dot" data-color="${esc(c.color)}"></span>${esc(c.name)}
+        <span class="muted small">${moneyRound(s.byCat.get(c.id) || 0)} spent</span></label>
+        <input id="b-${esc(c.id)}" class="budget-input" data-id="${esc(c.id)}" inputmode="numeric" pattern="[0-9]*" placeholder="No limit" value="${b && b.amount ? b.amount : ''}"></li>`;
+    }).join('')}</ul>
+  </section>
+  <section class="block">
+    <div class="block-head"><h2 class="block-title">Bills and reminders</h2><button class="link" data-action="bill-new">Add bill</button></div>
+    ${bills.length ? `<ul class="bills">${bills.map((b) => `<li class="bill ${b.paid ? 'paid' : daysUntil(b.dueDate) < 0 ? 'overdue' : ''}">
+      <button class="bill-open" data-action="bill-edit" data-id="${esc(b.id)}"><p class="bill-name">${esc(b.name)}</p>
+      <p class="bill-when">${b.paid ? 'Paid' : esc(fmtDay(b.dueDate))} · ${esc({ monthly: 'every month', yearly: 'every year', once: 'one time' }[b.repeat] || '')}</p></button>
+      <span class="num">${money(b.amount)}</span>
+      ${b.paid ? '' : `<button class="btn small" data-action="bill-paid" data-id="${esc(b.id)}">Mark paid</button>`}
+    </li>`).join('')}</ul>` : '<p class="muted">Add rent, SIPs, phone and card bills to get reminders on the Home screen. Card statements found in Gmail appear here automatically.</p>'}
+  </section>`;
+}
+
+function viewMore() {
+  const hasId = !!gmail.clientId();
+  const base = `${location.origin}${location.pathname}`;
+  const sync = S.lastGmailSync ? `Last checked ${new Date(S.lastGmailSync * 1000).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}` : 'Not checked yet';
+  return `<div class="monthbar"><h1 class="month-title">More</h1></div>
+  <section class="block" id="gmail">
+    <h2 class="block-title">Gmail</h2>
+    ${hasId ? `<p class="muted">Reads bank alert e-mails and card statements on this phone. Google only sees the sign-in and the read request.</p>
+      <p class="small muted">${esc(sync)}</p>
+      <div class="row-btns"><button class="btn primary" data-action="gmail-sync" ${S.busy ? 'disabled' : ''}>${S.busy ? 'Checking…' : 'Check Gmail'}</button>
+      ${gmail.isSignedIn() ? '<button class="btn" data-action="gmail-signout">Disconnect</button>' : ''}</div>
+      <details><summary>Search used</summary><textarea id="gq" rows="3" aria-label="Gmail search">${esc(S.gmailQuery)}</textarea>
+      <button class="btn small" data-action="gmail-query">Save search</button> <button class="btn small ghost" data-action="gmail-query-reset">Reset</button></details>`
+      : '<p class="muted">Gmail isn’t set up yet. Put your own Google client ID in <code>config.js</code> — SETUP.md walks through it in about ten minutes.</p>'}
+  </section>
+
+  <section class="block" id="shortcut">
+    <h2 class="block-title">Bank SMS automation</h2>
+    <p class="muted">iPhone apps can’t read Messages, so an iOS Shortcut hands each bank SMS to this app.</p>
+    <ol class="steps">
+      <li>Open Shortcuts, then Automation, then New Automation, then Message.</li>
+      <li>Message contains: <b>debited</b> (make one automation each for <b>credited</b>, <b>spent</b> and <b>sent</b>). Choose Run Immediately.</li>
+      <li>Add the action URL Encode with the Message content.</li>
+      <li>Add Open URLs with this address, followed by the encoded text:</li>
+    </ol>
+    <div class="copyline"><code id="sc-url">${esc(base)}#sms=</code><button class="btn small" data-action="copy" data-target="sc-url">Copy</button></div>
+    <p class="small muted">The text travels after the # so it never reaches any server, not even the one hosting this app.</p>
+    <p class="small muted">Open URLs opens Safari, and Safari keeps its data apart from the Home Screen app. Either use Passbook in Safari, or also add Copy to Clipboard to the Shortcut and use Paste from clipboard here.</p>
+  </section>
+
+  <section class="block">
+    <h2 class="block-title">Accounts</h2>
+    ${S.accounts.length ? `<ul class="accounts">${S.accounts.map((a) => `<li><button class="acct" data-action="acct-edit" data-id="${esc(a.id)}">
+      <span><span class="bill-name">${esc(a.name)}</span><span class="small muted">${esc({ bank: 'Bank account', card: 'Card', wallet: 'Wallet', cash: 'Cash' }[a.type] || '')}</span></span>
+      <span class="num">${a.balance != null ? `${esc(a.balanceKind === 'limit' ? 'Limit ' : '')}${money(a.balance)}` : ''}</span></button></li>`).join('')}</ul>`
+      : '<p class="muted">Accounts appear as messages come in.</p>'}
+  </section>
+
+  <section class="block">
+    <h2 class="block-title">Category rules</h2>
+    ${S.rules.length ? `<ul class="rules">${S.rules.map((r) => `<li><span>“${esc(r.match)}” goes to ${esc(cat(r.category).name)}</span>
+      <button class="link danger" data-action="rule-del" data-id="${esc(r.id)}">Remove</button></li>`).join('')}</ul>`
+      : '<p class="muted">When you change a category you can tick “Always for this merchant” to make a rule.</p>'}
+  </section>
+
+  <section class="block">
+    <h2 class="block-title">Backup</h2>
+    <p class="muted">Your data is only on this phone. Save a backup to Files now and then.</p>
+    <div class="row-btns"><button class="btn" data-action="export-json">Save backup (JSON)</button><button class="btn" data-action="export-csv">Export CSV</button></div>
+    <label class="btn file">Restore or import<input type="file" id="import-file" accept=".json,.csv,application/json,text/csv"></label>
+  </section>
+
+  <section class="block">
+    <h2 class="block-title">Privacy</h2>
+    <p class="muted">No accounts, no analytics, no server. Data is kept in this browser’s storage; deleting the app from the Home Screen deletes it.</p>
+    ${S.txns.some((t) => t.source === 'sample') ? '<button class="btn" data-action="clear-samples">Remove sample data</button>' : ''}
+    <button class="btn danger" data-action="erase">Erase everything on this phone</button>
+  </section>`;
+}
+
+function installHint() {
+  const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  const ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  if (standalone || !ios) return '';
+  return `<aside class="hint"><b>Install:</b> tap the Share button, then “Add to Home Screen”. It then opens full-screen and works offline.</aside>`;
+}
+
+// ---------- sheets ----------
+const sheet = () => $('#sheet');
+function openSheet(html, onReady) {
+  const d = sheet();
+  $('#sheet-body').innerHTML = html;
+  $('#sheet-body').querySelectorAll('[data-color]').forEach((el) => el.style.setProperty('--c', el.dataset.color));
+  if (!d.open) d.showModal();
+  onReady && onReady(d);
+}
+const closeSheet = () => sheet().open && sheet().close();
+
+function addSheet() {
+  openSheet(`<h2 class="sheet-title">Add transactions</h2>
+    <div class="seg" role="tablist"><button role="tab" data-action="add-tab" data-v="paste" aria-pressed="true">Paste SMS</button><button role="tab" data-action="add-tab" data-v="manual" aria-pressed="false">Enter by hand</button></div>
+    <div id="add-paste">
+      <label for="paste" class="small muted">Paste one or more bank messages. Separate them with a blank line.</label>
+      <textarea id="paste" rows="7" placeholder="Sent Rs.450.00 From HDFC Bank A/C *1234 To SWIGGY On 14/12/24 …"></textarea>
+      <div class="row-btns"><button class="btn primary" data-action="paste-add">Add</button>
+      ${navigator.clipboard && navigator.clipboard.readText ? '<button class="btn" data-action="paste-clip">Paste from clipboard</button>' : ''}</div>
+      <p id="paste-out" class="small" aria-live="polite"></p>
+    </div>
+    <form id="add-manual" hidden>${txnFields({ type: 'debit', date: today(), category: 'other' })}
+      <div class="row-btns"><button class="btn primary" type="submit">Save</button></div></form>`);
+}
+
+function txnFields(t) {
+  return `<div class="seg" role="group" aria-label="Type">
+      <label><input type="radio" name="type" value="debit" ${t.type === 'debit' ? 'checked' : ''}><span>Spent</span></label>
+      <label><input type="radio" name="type" value="credit" ${t.type === 'credit' ? 'checked' : ''}><span>Received</span></label></div>
+    <label class="field">Amount (₹)<input name="amount" inputmode="decimal" required value="${t.amount ?? ''}" placeholder="0"></label>
+    <label class="field">Merchant or person<input name="merchant" value="${esc(t.merchant || '')}" autocomplete="off"></label>
+    <label class="field">Date<input name="date" type="date" required value="${esc(t.date)}"></label>
+    <label class="field">Category<select name="category">${S.categories.map((c) => `<option value="${esc(c.id)}" ${t.category === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>
+    <label class="field">Account<select name="accountId"><option value="">None</option>${S.accounts.map((a) => `<option value="${esc(a.id)}" ${t.accountId === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
+    <label class="field">Note<input name="note" value="${esc(t.note || '')}"></label>`;
+}
+
+function editSheet(id) {
+  const t = S.txns.find((x) => x.id === id);
+  if (!t) return;
+  openSheet(`<h2 class="sheet-title">${esc(t.merchant || 'Transaction')}</h2>
+    <form id="edit-form" data-id="${esc(t.id)}">${txnFields(t)}
+      ${t.merchant ? `<label class="check"><input type="checkbox" name="always"> Always use this category for “${esc(t.merchant)}”</label>` : ''}
+      ${t.raw ? `<details><summary>Original message</summary><p class="raw">${esc(t.raw)}</p></details>` : ''}
+      <div class="row-btns"><button class="btn primary" type="submit">Save</button>
+      <button class="btn danger" type="button" data-action="txn-del" data-id="${esc(t.id)}">Delete</button></div>
+    </form>`);
+}
+
+function billSheet(id) {
+  const b = S.bills.find((x) => x.id === id) || { id: '', name: '', amount: '', dueDate: today(), repeat: 'monthly', category: 'bills' };
+  openSheet(`<h2 class="sheet-title">${b.id ? 'Edit bill' : 'New bill'}</h2>
+    <form id="bill-form" data-id="${esc(b.id)}">
+      <label class="field">Name<input name="name" required value="${esc(b.name)}" placeholder="Rent, phone, SIP…"></label>
+      <label class="field">Amount (₹)<input name="amount" inputmode="decimal" required value="${b.amount}"></label>
+      <label class="field">Next due date<input name="dueDate" type="date" required value="${esc(b.dueDate)}"></label>
+      <label class="field">Repeats<select name="repeat">${[['monthly', 'Every month'], ['yearly', 'Every year'], ['once', 'One time']].map(([v, l]) => `<option value="${v}" ${b.repeat === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+      <div class="row-btns"><button class="btn primary" type="submit">Save</button>
+      ${b.id ? `<button class="btn danger" type="button" data-action="bill-del" data-id="${esc(b.id)}">Delete</button>` : ''}</div>
+    </form>`);
+}
+
+function acctSheet(id) {
+  const a = acct(id);
+  if (!a) return;
+  openSheet(`<h2 class="sheet-title">Account</h2>
+    <form id="acct-form" data-id="${esc(a.id)}">
+      <label class="field">Name<input name="name" required value="${esc(a.name)}"></label>
+      <label class="field">Type<select name="type">${[['bank', 'Bank account'], ['card', 'Card'], ['wallet', 'Wallet'], ['cash', 'Cash']].map(([v, l]) => `<option value="${v}" ${a.type === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+      <p class="small muted">${a.balance != null ? `Last ${a.balanceKind === 'limit' ? 'available limit' : 'balance'} seen: ${money(a.balance)} on ${esc(fmtDay(a.balanceDate))}` : 'No balance seen in messages yet.'}</p>
+      <div class="row-btns"><button class="btn primary" type="submit">Save</button></div>
+    </form>`);
+}
+
+// ---------- actions ----------
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.remove('show'), 3200);
+}
+
+function download(name, type, text) {
+  const blob = new Blob([text], { type });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+async function markBillPaid(id) {
+  const b = S.bills.find((x) => x.id === id);
+  if (!b) return;
+  if (b.repeat === 'monthly') b.dueDate = addMonths(b.dueDate, 1);
+  else if (b.repeat === 'yearly') b.dueDate = addMonths(b.dueDate, 12);
+  else b.paid = true;
+  await db.put('bills', b);
+  toast(b.paid ? `${b.name} marked paid` : `${b.name} paid. Next due ${fmtDay(b.dueDate)}`);
+  render();
+}
+
+async function gmailSync() {
+  S.busy = true; render();
+  try {
+    const started = Math.floor(Date.now() / 1000);
+    const r = await gmail.fetchAlerts({
+      query: S.gmailQuery,
+      afterEpoch: S.lastGmailSync ? S.lastGmailSync - 86400 : 0,
+      onProgress: (n, total) => { const b = $('[data-action="gmail-sync"]'); if (b) b.textContent = `Reading ${n} of ${total}…`; },
+    });
+    const added = await ingest(r.txns, 'gmail');
+    const bills = await ingestStatements(r.statements);
+    S.lastGmailSync = started;
+    await db.setMeta('lastGmailSync', started);
+    toast(`Read ${r.scanned} e-mails: ${added.added} new, ${added.dupes} already here${bills ? `, ${bills} bill${bills > 1 ? 's' : ''}` : ''}`);
+  } catch (e) {
+    toast(e.message || 'Gmail check failed');
+  } finally {
+    S.busy = false; render();
+  }
+}
+
+async function importFile(file) {
+  const text = await file.text();
+  if (/\.json$/i.test(file.name) || text.trim().startsWith('{')) {
+    let data;
+    try { data = JSON.parse(text); } catch { toast('That file isn’t a valid backup'); return; }
+    if (!data || data.app !== 'pf-mobile') { toast('That file isn’t a Passbook backup'); return; }
+    await db.restoreAll(data.data);
+    await load();
+    toast(`Restored ${data.data.txns ? data.data.txns.length : 0} transactions`);
+  } else {
+    const rows = parseCSV(text);
+    const byName = new Map(S.accounts.map((a) => [a.name.toLowerCase(), a.id]));
+    const catBy = new Map(S.categories.flatMap((c) => [[c.id, c.id], [c.name.toLowerCase(), c.id]]));
+    const parsed = rows.map((r) => ({
+      date: /^\d{4}-\d{2}-\d{2}$/.test(r.date) ? r.date : null,
+      type: /^(credit|cr|received)$/i.test(r.type) ? 'credit' : 'debit',
+      amount: Math.abs(parseFloat(String(r.amount).replace(/[^\d.-]/g, ''))),
+      merchant: r.merchant || r.description || '', note: r.note || '',
+      category: catBy.get((r.category || '').toLowerCase()) || undefined,
+      accountId: byName.get((r.account || '').toLowerCase()) || undefined,
+      balance: r.balance ? parseFloat(r.balance) : null, ref: r.ref || '', source: r.source || 'csv',
+    })).filter((p) => p.date && p.amount > 0);
+    const res = await ingest(parsed, 'csv');
+    toast(`Imported ${res.added} rows${res.dupes ? `, skipped ${res.dupes} duplicates` : ''}`);
+  }
+  render();
+}
+
+const actions = {
+  go: (el) => {
+    S.view = el.dataset.view; render(); window.scrollTo(0, 0);
+    if (el.dataset.anchor) requestAnimationFrame(() => { const a = document.getElementById(el.dataset.anchor); a && a.scrollIntoView(); });
+  },
+  month: (el) => { S.month = shiftMonth(S.month, Number(el.dataset.n)); render(); },
+  ftype: (el) => { S.filter.type = el.dataset.v; render(); },
+  'open-add': () => addSheet(),
+  'add-tab': (el) => {
+    const manual = el.dataset.v === 'manual';
+    $('#add-paste').hidden = manual; $('#add-manual').hidden = !manual;
+    el.parentElement.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b === el)));
+  },
+  'paste-clip': async () => {
+    try { $('#paste').value = await navigator.clipboard.readText(); } catch { toast('Clipboard access was blocked'); }
+  },
+  'paste-add': async () => {
+    const r = await ingestText($('#paste').value, 'paste');
+    $('#paste-out').textContent = `${r.added} added${r.dupes ? `, ${r.dupes} already recorded` : ''}${r.skipped ? `, ${r.skipped} not recognised as transactions` : ''}.`;
+    if (r.added) { $('#paste').value = ''; render(); }
+  },
+  edit: (el) => editSheet(el.dataset.id),
+  'txn-del': async (el) => {
+    if (el.dataset.armed !== '1') { el.dataset.armed = '1'; el.textContent = 'Tap again to delete'; return; }
+    S.txns = S.txns.filter((t) => t.id !== el.dataset.id);
+    await db.del('txns', el.dataset.id);
+    rebuildIndex(); closeSheet(); toast('Deleted'); render();
+  },
+  'bill-new': () => billSheet(''),
+  'bill-edit': (el) => billSheet(el.dataset.id),
+  'bill-paid': (el) => markBillPaid(el.dataset.id),
+  'bill-del': async (el) => {
+    S.bills = S.bills.filter((b) => b.id !== el.dataset.id);
+    await db.del('bills', el.dataset.id); closeSheet(); toast('Bill deleted'); render();
+  },
+  'acct-edit': (el) => acctSheet(el.dataset.id),
+  'rule-del': async (el) => {
+    S.rules = S.rules.filter((r) => r.id !== el.dataset.id);
+    await db.del('rules', el.dataset.id); render();
+  },
+  copy: async (el) => {
+    const text = document.getElementById(el.dataset.target).textContent;
+    try { await navigator.clipboard.writeText(text); toast('Copied'); } catch { toast('Copy blocked; select the text instead'); }
+  },
+  'gmail-sync': () => gmailSync(),
+  'gmail-signout': () => { gmail.signOut(); toast('Disconnected from Gmail'); render(); },
+  'gmail-query': async () => { S.gmailQuery = $('#gq').value.trim() || gmail.DEFAULT_QUERY; await db.setMeta('gmailQuery', S.gmailQuery); toast('Search saved'); },
+  'gmail-query-reset': async () => { S.gmailQuery = gmail.DEFAULT_QUERY; await db.setMeta('gmailQuery', S.gmailQuery); render(); },
+  'export-json': async () => {
+    const data = await db.dumpAll();
+    download(`passbook-backup-${today()}.json`, 'application/json', JSON.stringify({ app: 'pf-mobile', version: 1, exportedAt: new Date().toISOString(), data }, null, 1));
+  },
+  'export-csv': () => {
+    const rows = S.txns.slice().sort(byDateDesc).map((t) => ({ ...t, category: cat(t.category).name, account: acct(t.accountId)?.name || '' }));
+    download(`passbook-${today()}.csv`, 'text/csv', toCSV(rows));
+  },
+  'load-samples': async () => {
+    const r = await ingest(SAMPLE_SMS().map((s) => ({ ...parseMessage(s.text, { date: s.date }), source: 'sample' })), 'sample');
+    if (!S.budgets.length) {
+      S.budgets = [{ id: 'food', amount: 6000 }, { id: 'groceries', amount: 8000 }, { id: 'shopping', amount: 5000 }, { id: 'transport', amount: 3000 }];
+      await db.putMany('budgets', S.budgets);
+    }
+    if (!S.bills.length) {
+      const fifth = `${today().slice(0, 8)}05`;
+      S.bills = [
+        { id: 'sample-rent', name: 'Rent', amount: 18000, dueDate: today() > fifth ? addMonths(fifth, 1) : fifth, repeat: 'monthly', category: 'rent', sample: true },
+        { id: 'sample-phone', name: 'Phone recharge', amount: 299, dueDate: localISO(new Date(Date.now() + 3 * 86400000)), repeat: 'monthly', category: 'bills', sample: true },
+      ];
+      await db.putMany('bills', S.bills);
+    }
+    toast(`Loaded ${r.added} sample transactions`); render();
+  },
+  'clear-samples': async () => {
+    const gone = S.txns.filter((t) => t.source === 'sample');
+    S.txns = S.txns.filter((t) => t.source !== 'sample');
+    for (const t of gone) await db.del('txns', t.id);
+    for (const b of S.bills.filter((x) => x.sample)) await db.del('bills', b.id);
+    S.bills = S.bills.filter((b) => !b.sample);
+    rebuildIndex(); toast('Sample data removed'); render();
+  },
+  erase: async (el) => {
+    if (el.dataset.armed !== '1') { el.dataset.armed = '1'; el.textContent = 'Tap again to erase everything'; return; }
+    for (const s of db.STORES) await db.clear(s);
+    await load(); toast('All data erased'); render();
+  },
+};
+
+function onClick(e) {
+  const el = e.target.closest('[data-action]');
+  if (!el) {
+    if (e.target === sheet()) closeSheet(); // tap on backdrop
+    return;
+  }
+  const fn = actions[el.dataset.action];
+  if (fn) { e.preventDefault(); fn(el); }
+}
+
+async function onSubmit(e) {
+  const f = e.target;
+  e.preventDefault();
+  const v = Object.fromEntries(new FormData(f).entries());
+  if (f.id === 'edit-form' || f.id === 'add-manual') {
+    const amount = Math.abs(parseFloat(String(v.amount).replace(/,/g, '')));
+    if (!(amount > 0)) { toast('Enter an amount'); return; }
+    if (f.id === 'add-manual') {
+      await ingest([{ type: v.type, amount, merchant: v.merchant.trim(), date: v.date, category: v.category, accountId: v.accountId, note: v.note, source: 'manual', raw: '' }], 'manual');
+      closeSheet(); toast('Saved'); render(); return;
+    }
+    const t = S.txns.find((x) => x.id === f.dataset.id);
+    Object.assign(t, { type: v.type, amount, merchant: v.merchant.trim(), date: v.date, category: v.category, accountId: v.accountId, note: v.note });
+    await db.put('txns', t);
+    if (v.always && t.merchant) {
+      const match = t.merchant.toLowerCase();
+      const existing = S.rules.find((r) => r.match === match);
+      const rule = existing ? Object.assign(existing, { category: v.category }) : { id: uid(), match, category: v.category };
+      if (!existing) S.rules.push(rule);
+      await db.put('rules', rule);
+      const same = S.txns.filter((x) => x.merchant && x.merchant.toLowerCase().includes(match) && x.category !== v.category);
+      same.forEach((x) => { x.category = v.category; });
+      if (same.length) await db.putMany('txns', same);
+      toast(`Saved. ${same.length ? `Updated ${same.length} other entr${same.length === 1 ? 'y' : 'ies'}.` : 'Rule added.'}`);
+    } else toast('Saved');
+    rebuildIndex(); closeSheet(); render();
+  } else if (f.id === 'bill-form') {
+    const amount = Math.abs(parseFloat(String(v.amount).replace(/,/g, '')));
+    const b = S.bills.find((x) => x.id === f.dataset.id) || { id: uid(), category: 'bills' };
+    Object.assign(b, { name: v.name.trim(), amount, dueDate: v.dueDate, repeat: v.repeat, paid: false });
+    if (!S.bills.includes(b)) S.bills.push(b);
+    await db.put('bills', b); closeSheet(); toast('Bill saved'); render();
+  } else if (f.id === 'acct-form') {
+    const a = acct(f.dataset.id);
+    Object.assign(a, { name: v.name.trim(), type: v.type });
+    await db.put('accounts', a); closeSheet(); render();
+  }
+}
+
+let qTimer;
+function onInput(e) {
+  if (e.target.id === 'q') {
+    clearTimeout(qTimer);
+    qTimer = setTimeout(() => {
+      const wasSearching = !!S.filter.q;
+      S.filter.q = e.target.value;
+      if (wasSearching !== !!S.filter.q) {
+        // Header switches between month and "All months"; keep the keyboard up.
+        const pos = e.target.selectionStart;
+        render();
+        const q = $('#q'); q.focus(); q.setSelectionRange(pos, pos);
+      } else {
+        $('#results').innerHTML = results();
+        app().querySelectorAll('#results [data-color]').forEach((el) => el.style.setProperty('--c', el.dataset.color));
+      }
+    }, 200);
+  }
+}
+
+async function onChange(e) {
+  const el = e.target;
+  if (el.id === 'fcat') { S.filter.cat = el.value; render(); }
+  else if (el.id === 'facct') { S.filter.account = el.value; render(); }
+  else if (el.classList.contains('budget-input')) {
+    const amount = parseInt(el.value.replace(/\D/g, ''), 10) || 0;
+    const b = { id: el.dataset.id, amount };
+    S.budgets = S.budgets.filter((x) => x.id !== b.id);
+    if (amount) { S.budgets.push(b); await db.put('budgets', b); } else await db.del('budgets', b.id);
+    toast(amount ? `Budget set: ${moneyRound(amount)} a month` : 'Budget removed');
+  } else if (el.id === 'import-file' && el.files[0]) {
+    await importFile(el.files[0]);
+  }
+}
+
+// ---------- boot ----------
+async function boot() {
+  document.addEventListener('click', onClick);
+  document.addEventListener('submit', onSubmit);
+  document.addEventListener('input', onInput);
+  document.addEventListener('change', onChange);
+  window.addEventListener('hashchange', handleFragment);
+  await load();
+  render();
+  await handleFragment();
+  db.persist();
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+  document.documentElement.dataset.ready = '1';
+}
+
+boot().catch((e) => {
+  app().innerHTML = `<section class="empty"><h2>Couldn’t open your data</h2><p>${esc(e.message)}</p><p>Private browsing blocks storage. Open the app normally and try again.</p></section>`;
+});

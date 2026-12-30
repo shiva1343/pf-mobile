@@ -1,0 +1,72 @@
+# Passbook: a private money diary for iPhone
+
+A personal-finance app you install from Safari (a PWA). It turns Indian bank, card and UPI
+alerts into a ledger, with categories, monthly budgets, bill reminders and a month summary.
+
+- **Your data stays on your phone.** Everything is stored in the browser's IndexedDB on the device.
+  There's no backend, no account, no analytics and no third-party scripts.
+- **Bank SMS** arrive through an iOS Shortcut that opens the app with the message after the `#`
+  in the address, so the text never reaches a server. You can also paste messages by hand.
+- **Gmail** (optional): sign in with Google on the phone, and the app reads bank alert e-mails
+  and card statements using the read-only Gmail permission. They're parsed on the phone.
+  The sign-in token stays in memory and is never stored.
+- **Backup:** export and import as JSON (full backup) or CSV (transactions).
+- Works offline and supports dark mode and iPhone safe areas.
+
+This is also a **template**: fork it and follow **[SETUP.md](SETUP.md)** to run your own
+copy with your own Google client ID. Nothing is shared between copies.
+
+## What it understands
+
+SMS and e-mail alerts from HDFC, ICICI, SBI, Axis, Kotak, IDFC First, Yes, PNB and others;
+UPI sent/received; debit and credit card spends; ATM withdrawals; NEFT/IMPS credits; refunds;
+and Paytm or Amazon Pay wallets. From each one it pulls the amount, debit or credit,
+merchant, account last 4 digits, date, balance or available limit, and the reference number.
+OTPs, mandates ("will be debited"), collect requests, declined transactions and offers are
+ignored. Card statement e-mails become bill reminders with the due date and amount due.
+
+The same transaction arriving twice (for example SMS and e-mail, or pasted again) is
+recognised by its reference number, or else by date, amount, account and merchant.
+
+## Project layout
+
+```
+index.html            app shell (CSP meta tag, no inline scripts)
+styles.css            all styles
+config.example.js     template for config.js (your Google OAuth client ID)
+config.js             your copy (empty by default)
+sw.js                 service worker: offline app shell, never caches data or Google calls
+manifest.webmanifest  install metadata
+js/parser.js          SMS / e-mail parser (pure, no DOM)
+js/categories.js      default categories and keyword rules
+js/app.js             UI and state
+js/db.js              IndexedDB wrapper
+js/gmail.js           Google sign-in and Gmail fetch
+js/csv.js             CSV import/export
+js/samples.js         made-up demo messages
+tests/                parser unit tests + headless browser smoke test
+tools/make_icons.py   regenerates the icons
+```
+
+No build step: the files are served as they are.
+
+## Develop
+
+```sh
+python3 -m http.server 8787        # then open http://localhost:8787
+npm test                           # parser unit tests (Node 20+)
+npm install && npm run smoke       # headless smoke test (uses your installed Google Chrome)
+```
+
+To test on an iPhone on the same Wi-Fi, serve over HTTPS (service workers and Google
+sign-in need a secure origin), or push to your GitHub Pages fork.
+
+All test messages are invented. Never commit real SMS, account numbers or e-mails.
+
+## Privacy notes
+
+- The CSP allows scripts only from this site and `accounts.google.com/gsi/` (Google sign-in,
+  loaded only when you tap *Check Gmail*). Network access is limited to `gmail.googleapis.com`
+  and Google's sign-in endpoints.
+- `referrer` is off, nothing is cached except the app's own files, and the `#sms=` fragment is
+  removed from the address bar as soon as it's read.
