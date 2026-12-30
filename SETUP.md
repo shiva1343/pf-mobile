@@ -56,50 +56,59 @@ In Testing mode Google asks you to sign in again about once a week. That's expec
 
 The client ID isn't a secret. It only works on the address you listed in step 3.
 
-## 5. Install it on your iPhone
+## 5. Put it on your iPhone (use Safari)
+
+**Always use Passbook in Safari.** On iPhone, an app opened as a separate "web app" from the
+Home Screen keeps its own storage, apart from Safari. The SMS Shortcut (step 6) can only
+open Safari, so everything has to live in Safari. A Home Screen icon that opens Safari gives
+you the same one-tap launch.
 
 1. Open your app address (`https://YOUR-NAME.github.io/pf-mobile/`) in **Safari**.
-2. Tap the **Share** button, then **Add to Home Screen**, then **Add**.
-3. Open **Passbook** from your Home Screen. It opens full-screen and works offline.
+2. Tap **Share**, then **Add to Home Screen**. **Switch off "Open as Web App"**, then tap **Add**.
+3. The **Passbook** icon now opens Safari on the app. It works offline too.
 4. To try it out, tap **Try it with sample data**. When you're done, go to
    More and tap **Remove sample data**.
 
-## 6. Bring in bank SMS automatically (iOS Shortcut)
+If Passbook ever shows a red "Use Passbook in Safari" note, it was added as a web app.
+Delete that icon and repeat step 2.
 
-iPhone apps can't read your Messages. Instead, a Shortcuts automation passes each bank
-SMS to Passbook.
+## 6. Bring in your transactions
 
-1. Open the **Shortcuts** app, then **Automation**, then **+** (New Automation), then **Message**.
-2. **Message Contains**: `debited`. Choose **Run Immediately** and turn off *Notify When Run*. Tap **Next**.
-3. Tap **New Blank Automation** and add these actions:
-   1. **URL Encode**, with input set to *Shortcut Input* (or *Message*). If you see a choice, pick the message **Content**.
-   2. **Text**: type your app address followed by `#sms=`, then insert the
-      *URL Encoded Text* variable right after it. For example:
-      `https://YOUR-NAME.github.io/pf-mobile/#sms=`*[URL Encoded Text]*
-   3. **Open URLs**, with input set to the *Text* from the previous step.
-4. Make the same automation again for the words `credited`, `spent` and `sent`. Many banks
-   use one of these four words.
+### Gmail (main way)
 
-The message travels after the `#`, which browsers never send to any server. GitHub
-doesn't see it either.
+For banks and cards that email you about every transaction: in Passbook open **More**,
+then **Gmail**, then **Connect Gmail**, and sign in. Tap **Fetch** whenever you want the
+latest. Messages are read and parsed on your phone only.
 
-**Important: Safari and the Home Screen app keep separate data.** "Open URLs" opens
-**Safari**, and on iPhone a Home Screen app has its own storage, separate from Safari's.
-Choose one of these:
+### SMS, only for banks that don't email (one Shortcut)
 
-- **Simplest:** use Passbook in Safari instead of from the Home Screen (pin the tab or add a
-  bookmark). The Shortcut and the app then share the same data.
-- **Home Screen app:** add a **Copy to Clipboard** action (with the message) before *Open URLs*.
-  When you next open Passbook, tap **+**, then **Paste from clipboard**, then **Add**.
-  Duplicates are skipped automatically, so pasting the same message twice is harmless.
+Some banks only send an SMS for small payments. One ready-made Shortcut covers them all.
+It checks each SMS and passes on only transactions from the banks you list. OTPs and
+everything else are ignored.
+
+1. In Passbook open **More**, then **Bank SMS automation**. Tap **Copy** next to your address,
+   then tap **Get the Shortcut**. (Or open `shortcuts/Passbook-SMS.shortcut` from your
+   GitHub copy.) If Safari only downloads it, open **Downloads** and tap it.
+2. Tap **Add Shortcut**. When it asks, paste your Passbook address. Then type the banks that
+   only send SMS, separated by `|`. Use the sender code (the part after `AD-`/`VM-` in
+   Messages, for example `KOTAKB`) and/or the bank name, for example `KOTAKB|Kotak`.
+3. In Shortcuts open **Automation**, tap **+**, then **Message**. Leave **Sender** and
+   **Message Contains** empty, so it runs for every SMS. (If your iPhone insists on a word,
+   use `Rs`.)
+4. Choose **Run Immediately**, tap **Next**, then pick **Passbook SMS**.
+
+When a matching SMS arrives, Safari opens Passbook for a moment and adds the transaction.
+The message travels after the `#` in the link. Browsers never send that part to any server,
+so GitHub doesn't see it either.
+
+To change your bank list later, open the shortcut in Shortcuts and edit the second text box.
 
 You can always paste messages by hand too: tap **+**, paste one or more SMS (leave a blank
-line between them), then tap **Add**.
+line between them), then tap **Add**. Duplicates are skipped automatically.
 
 ## 7. Back up now and then
 
-All data is only on your phone. Deleting the app from the Home Screen, or clearing Safari
-website data, deletes it. In **More**, tap **Backup**, then **Save backup (JSON)**, and keep the
+All data is only on your phone, in Safari. Clearing Safari's website data deletes it. In **More**, tap **Backup**, then **Save backup (JSON)**, and keep the
 file in iCloud Drive or Files. To restore it, tap **Restore or import**.
 
 ---

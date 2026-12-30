@@ -201,7 +201,7 @@ function summary(ym) {
 function render() {
   document.querySelectorAll('.tabbar [data-view]').forEach((b) => b.setAttribute('aria-current', b.dataset.view === S.view ? 'page' : 'false'));
   const v = { home: viewHome, activity: viewActivity, plan: viewPlan, more: viewMore }[S.view] || viewHome;
-  app().innerHTML = v();
+  app().innerHTML = standaloneWarning() + v();
   app().querySelectorAll('[data-w]').forEach((el) => { el.style.width = `${el.dataset.w}%`; });
   app().querySelectorAll('[data-color]').forEach((el) => { el.style.setProperty('--c', el.dataset.color); });
   app().dataset.view = S.view;
@@ -221,9 +221,9 @@ function emptyState() {
     <h2>Your passbook is empty</h2>
     <p>Bring in transactions from your bank messages. Everything stays on this phone.</p>
     <div class="stack">
-      <button class="btn primary" data-action="open-add">Paste bank SMS</button>
-      <button class="btn" data-action="go" data-view="more" data-anchor="gmail">Connect Gmail</button>
+      <button class="btn primary" data-action="go" data-view="more" data-anchor="gmail">Connect Gmail</button>
       <button class="btn" data-action="go" data-view="more" data-anchor="shortcut">Set up the SMS Shortcut</button>
+      <button class="btn" data-action="open-add">Paste bank SMS</button>
       <button class="btn ghost" data-action="load-samples">Try it with sample data</button>
     </div>
   </section>`;
@@ -399,16 +399,16 @@ function viewMore() {
 
   <section class="block" id="shortcut">
     <h2 class="block-title">Bank SMS automation</h2>
-    <p class="muted">iPhone apps can’t read Messages, so an iOS Shortcut hands each bank SMS to this app.</p>
+    <p class="muted">For banks that don’t email every transaction. One Shortcut checks each SMS and passes only those banks’ transactions to Passbook. OTPs and other messages are ignored.</p>
+    <a class="btn primary" href="shortcuts/Passbook-SMS.shortcut" download="Passbook-SMS.shortcut" data-testid="get-shortcut">Get the Shortcut</a>
+    <p class="small muted">When Shortcuts asks for your Passbook address, paste this:</p>
+    <div class="copyline"><code id="sc-url">${esc(base)}</code><button class="btn small" data-action="copy" data-target="sc-url">Copy</button></div>
     <ol class="steps">
-      <li>Open Shortcuts, then Automation, then New Automation, then Message.</li>
-      <li>Message contains: <b>debited</b> (make one automation each for <b>credited</b>, <b>spent</b> and <b>sent</b>). Choose Run Immediately.</li>
-      <li>Add the action URL Encode with the Message content.</li>
-      <li>Add Open URLs with this address, followed by the encoded text:</li>
+      <li>Tap <b>Get the Shortcut</b>, then <b>Add Shortcut</b>. Paste the address above, and list the banks that only send SMS (for example <b>KOTAKB|Kotak</b>).</li>
+      <li>In Shortcuts open <b>Automation</b>, tap <b>+</b>, then <b>Message</b>. Leave Sender and Message Contains empty, so it runs for every SMS.</li>
+      <li>Choose <b>Run Immediately</b>, tap <b>Next</b>, then pick <b>Passbook SMS</b>.</li>
     </ol>
-    <div class="copyline"><code id="sc-url">${esc(base)}#sms=</code><button class="btn small" data-action="copy" data-target="sc-url">Copy</button></div>
-    <p class="small muted">The text travels after the # so it never reaches any server, not even the one hosting this app.</p>
-    <p class="small muted">Open URLs opens Safari, and Safari keeps its data apart from the Home Screen app. Either use Passbook in Safari, or also add Copy to Clipboard to the Shortcut and use Paste from clipboard here.</p>
+    <p class="small muted">The message travels after the # in the link, so it never reaches any server, not even the one hosting this app.</p>
   </section>
 
   <section class="block">
@@ -444,8 +444,21 @@ function viewMore() {
 function installHint() {
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
   const ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
-  if (standalone || !ios) return '';
-  return `<aside class="hint"><b>Install:</b> tap the Share button, then “Add to Home Screen”. It then opens full-screen and works offline.</aside>`;
+  if (!ios) return '';
+  // The SMS Shortcut opens links in Safari, and a Home Screen web app keeps its own separate
+  // storage on iPhone. So Passbook should always run in Safari; the Home Screen icon should
+  // just open Safari ("Open as Web App" off).
+  if (standalone) return '';
+  return `<aside class="hint"><b>Add a Home Screen icon:</b> tap Share, then Add to Home Screen. Switch <b>Open as Web App</b> off so the icon opens Safari. That way the app and the SMS Shortcut share the same data. It works offline too.</aside>`;
+}
+
+function isStandalone() {
+  return matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+}
+
+function standaloneWarning() {
+  if (!isStandalone() || !/iphone|ipad|ipod/i.test(navigator.userAgent)) return '';
+  return `<aside class="hint warn" data-testid="standalone-warning"><b>Use Passbook in Safari.</b> This copy opened as a separate web app, which keeps its own data, so SMS sent by the Shortcut won’t show up here. Delete this icon, open the address in Safari, tap Share, then Add to Home Screen, and switch <b>Open as Web App</b> off. If you already added data here, save a backup in More first and restore it in Safari.</aside>`;
 }
 
 // ---------- sheets ----------

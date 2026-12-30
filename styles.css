@@ -247,6 +247,8 @@ select { background-image: none; }
   margin: 24px 0 0; padding: 12px 14px; border-radius: 12px;
   border: 1px dashed var(--rule); font-size: 14px; color: var(--ink-2);
 }
+.hint.warn { border-style: solid; border-color: var(--dr); color: var(--ink); margin-top: 12px; }
+a.btn { text-decoration: none; display: flex; align-items: center; justify-content: center; margin: 10px 0; }
 
 /* ---------- more ---------- */
 .steps { padding-left: 1.3em; margin: 8px 0; }

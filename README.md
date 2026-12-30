@@ -5,11 +5,16 @@ alerts into a ledger, with categories, monthly budgets, bill reminders and a mon
 
 - **Your data stays on your phone.** Everything is stored in the browser's IndexedDB on the device.
   There's no backend, no account, no analytics and no third-party scripts.
-- **Bank SMS** arrive through an iOS Shortcut that opens the app with the message after the `#`
-  in the address, so the text never reaches a server. You can also paste messages by hand.
-- **Gmail** (optional): sign in with Google on the phone, and the app reads bank alert e-mails
+- **Gmail (main path):** sign in with Google on the phone, and the app reads bank alert e-mails
   and card statements using the read-only Gmail permission. They're parsed on the phone.
   The sign-in token stays in memory and is never stored.
+- **Bank SMS, for banks that don't email:** one ready-made, signed iOS Shortcut
+  (`shortcuts/Passbook-SMS.shortcut`), run by a single Message automation. It passes on only
+  transactions from the banks you list, opening the app with the message after the `#` in the
+  address, so the text never reaches a server. You can also paste messages by hand.
+- **Use it in Safari.** The Shortcut can only open Safari, and a Home Screen *web app* has
+  separate storage on iPhone, so the Home Screen icon is added with "Open as Web App" off
+  (the manifest uses `display: browser`). If it's opened as a web app anyway, it shows a warning.
 - **Backup:** export and import as JSON (full backup) or CSV (transactions).
 - Works offline and supports dark mode and iPhone safe areas.
 
@@ -45,6 +50,8 @@ js/gmail.js           Google sign-in and Gmail fetch
 js/csv.js             CSV import/export
 js/samples.js         made-up demo messages
 tests/                parser unit tests + headless browser smoke test
+shortcuts/Passbook-SMS.shortcut   signed iOS Shortcut (import in one tap)
+tools/build_shortcut.py  builds and signs it (macOS: `shortcuts sign --mode anyone`)
 tools/make_icons.py   regenerates the icons
 ```
 
@@ -54,12 +61,20 @@ No build step: the files are served as they are.
 
 ```sh
 python3 -m http.server 8787        # then open http://localhost:8787
-npm test                           # parser unit tests (Node 20+)
+npm test                           # parser + Shortcut-filter unit tests (Node 20+)
+python3 tools/build_shortcut.py    # rebuild + sign the Shortcut after changing it
 npm install && npm run smoke       # headless smoke test (uses your installed Google Chrome)
 ```
 
 To test on an iPhone on the same Wi-Fi, serve over HTTPS (service workers and Google
 sign-in need a secure origin), or push to your GitHub Pages fork.
+
+Testing in the iOS Simulator: in this Xcode the Simulator app is called **Device Hub**
+(`open -a /Applications/Xcode.app/Contents/Applications/DeviceHub.app`). It's heavy on the
+laptop, so the headless Chrome smoke test is the normal check.
+
+The signed Shortcut's certificate expires after about a year (the current one runs to January 2028).
+Re-run `tools/build_shortcut.py` before then so new installs keep working.
 
 All test messages are invented. Never commit real SMS, account numbers or e-mails.
 

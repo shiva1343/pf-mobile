@@ -7,7 +7,7 @@ import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.json': 'application/json' };
+const TYPES = { '.shortcut': 'application/octet-stream', '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.json': 'application/json' };
 const ART = join(ROOT, 'tests', 'artifacts');
 
 const server = createServer(async (req, res) => {
@@ -23,7 +23,7 @@ await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const base = `http://127.0.0.1:${server.address().port}/`;
 
 const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const browser = await chromium.launch({ executablePath: CHROME, headless: true });
+const browser = await chromium.launch({ executablePath: CHROME, headless: true, args: ['--mute-audio'] });
 const ctx = await browser.newContext({
   viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true,
   userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
@@ -56,7 +56,7 @@ await step('service worker registers and caches shell', async () => {
 
 await step('manifest is valid', async () => {
   const m = await page.evaluate(() => fetch('manifest.webmanifest').then((r) => r.json()));
-  expect(m.display === 'standalone' && m.icons.length >= 2, 'manifest incomplete');
+  expect(m.display === 'browser' && m.icons.length >= 2, 'manifest incomplete');
 });
 
 await step('paste SMS adds transactions and de-duplicates', async () => {
@@ -167,6 +167,27 @@ await step('dark mode renders', async () => {
   const bg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
   expect(bg !== 'rgb(230, 238, 231)', 'dark background not applied');
   await page.emulateMedia({ colorScheme: 'light' });
+});
+
+await step('more: Shortcut download link and Safari address', async () => {
+  await page.click('.tabbar [data-view="more"]');
+  const href = await page.getAttribute('[data-testid="get-shortcut"]', 'href');
+  const r = await page.evaluate((h) => fetch(h).then(async (x) => ({ ok: x.ok, head: new Uint8Array(await x.arrayBuffer()).slice(0, 4).join(',') })), href);
+  expect(r.ok && r.head === '65,69,65,49', `shortcut file not served as a signed AEA archive: ${JSON.stringify(r)}`);
+  const addr = await page.textContent('#sc-url');
+  expect(addr === base && !addr.includes('#'), `address shown: ${addr}`);
+  expect(!(await page.isVisible('[data-testid="standalone-warning"]')), 'standalone warning shown in Safari');
+  await page.screenshot({ path: join(ART, 'more.png') });
+  await page.click('.tabbar [data-view="home"]');
+});
+
+await step('Home Screen web-app mode warns to use Safari', async () => {
+  const p2 = await ctx.newPage();
+  await p2.addInitScript(() => Object.defineProperty(navigator, 'standalone', { get: () => true }));
+  await p2.goto(base);
+  await p2.waitForSelector('html[data-ready="1"]');
+  expect(await p2.isVisible('[data-testid="standalone-warning"]'), 'no standalone warning');
+  await p2.close();
 });
 
 await step('works offline after first load', async () => {
