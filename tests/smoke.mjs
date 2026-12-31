@@ -34,7 +34,10 @@ const errors = [];
 const offsite = [];
 page.on('pageerror', (e) => errors.push(e.message));
 page.on('console', (m) => { if (m.type() === 'error' && !/config\.js|favicon/.test(m.text())) errors.push(m.text()); });
-page.on('request', (r) => { if (!r.url().startsWith(base) && !r.url().startsWith('data:')) offsite.push(r.url()); });
+// Google's sign-in script is the one allowed off-site load (More screen, when a client ID is set); kept offline here.
+const GIS = 'https://accounts.google.com/gsi/client';
+await ctx.route(GIS, (r) => r.fulfill({ contentType: 'text/javascript', body: '' }));
+page.on('request', (r) => { if (!r.url().startsWith(base) && !r.url().startsWith('data:') && r.url() !== GIS) offsite.push(r.url()); });
 
 let failed = 0;
 async function step(name, fn) {

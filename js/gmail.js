@@ -1,12 +1,18 @@
 // Gmail import, entirely in the browser.
-// Sign-in uses Google Identity Services (loaded from accounts.google.com only when you tap
-// "Connect Gmail"). The access token lives in memory only and is never stored or sent
-// anywhere except Google's own APIs.
+// Sign-in uses Google Identity Services (GIS), preloaded from accounts.google.com when a client
+// ID is set. The popup is opened straight from the tap (iOS Safari blocks popups opened after an
+// await). If the popup is blocked anyway, it falls back to a full-page Google sign-in that comes
+// back to this page with the token in the #fragment (checked against a random state).
+// The access token is short-lived (about an hour). It is kept in sessionStorage until it expires,
+// so a reload doesn't ask again, and is only ever sent to Google's own APIs.
 import { parseEmail, htmlToText } from './parser.js';
 
 const GIS_SRC = 'https://accounts.google.com/gsi/client';
+const AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const API = 'https://gmail.googleapis.com/gmail/v1/users/me';
 const SCOPE = 'https://www.googleapis.com/auth/gmail.readonly';
+const K_TOKEN = 'pf-gmail-token';
+const K_STATE = 'pf-oauth-state';
 
 export const DEFAULT_QUERY =
   '(debited OR credited OR spent OR "transaction alert" OR "UPI txn" OR "card statement" OR "statement for" OR (statement has:attachment filename:pdf)) -category:promotions -category:social';
@@ -18,49 +24,166 @@ export const OLD_QUERIES = [
 let token = null;
 let tokenExpiry = 0;
 
+const ss = {
+  get(k) { try { return JSON.parse(sessionStorage.getItem(k)); } catch { return null; } },
+  set(k, v) { try { sessionStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  del(k) { try { sessionStorage.removeItem(k); } catch {} },
+};
+
+function saveToken(t, expiresInSec) {
+  token = t;
+  tokenExpiry = Date.now() + (Number(expiresInSec) || 3600) * 1000;
+  ss.set(K_TOKEN, { t: token, exp: tokenExpiry });
+}
+function clearToken() { token = null; tokenExpiry = 0; ss.del(K_TOKEN); }
+
+// A token from earlier in this tab session (reload / reopened from the app switcher).
+(() => {
+  const saved = ss.get(K_TOKEN);
+  if (saved && saved.t && Date.now() < saved.exp - 60000) { token = saved.t; tokenExpiry = saved.exp; } else if (saved) ss.del(K_TOKEN);
+})();
+
 export function clientId() {
   const c = (globalThis.PF_CONFIG || {}).googleClientId || '';
   return /\.apps\.googleusercontent\.com$/.test(c) ? c : '';
 }
 
+/** Where Google sends the full-page sign-in back to: this page, without index.html or query. */
+export function redirectUri() {
+  const c = (globalThis.PF_CONFIG || {}).redirectUri;
+  if (c) return c;
+  return location.origin + location.pathname.replace(/index\.html$/, '');
+}
+
+/** Clear, specific messages for each way sign-in can fail. */
+export function signInMessage(type, detail = '') {
+  switch (type) {
+    case 'redirecting': return 'Opening Google sign-in…';
+    case 'superseded': return 'Sign-in was started again.';
+    case 'popup_failed_to_open': return 'Safari blocked the Google sign-in window.';
+    case 'popup_closed': return 'The Google sign-in window was closed before it finished.';
+    case 'access_denied': return 'Gmail access was denied. Tap Check Gmail and allow “Read your e-mail” to continue.';
+    case 'state_mismatch': return 'The sign-in reply didn’t match this request, so it was ignored. Tap Check Gmail again.';
+    case 'gis_unavailable': return 'Could not reach Google sign-in. Check your connection.';
+    case 'interaction_required': case 'login_required': case 'consent_required': return 'Google needs you to sign in again. Tap Check Gmail.';
+    default: return `Google sign-in did not finish (${type || 'unknown error'}${detail ? `: ${detail}` : ''}).`;
+  }
+}
+const signInError = (type, detail) => Object.assign(new Error(signInMessage(type, detail)), { code: type });
+
+let gisPromise = null;
+let gisFailedAt = 0;
 function loadGis() {
   if (globalThis.google && google.accounts && google.accounts.oauth2) return Promise.resolve();
-  return new Promise((resolve, reject) => {
+  if (gisPromise) return gisPromise;
+  if (Date.now() - gisFailedAt < 20000) return Promise.reject(signInError('gis_unavailable')); // don't hammer it offline
+  gisPromise = new Promise((resolve, reject) => {
     const s = document.createElement('script');
     s.src = GIS_SRC;
     s.async = true;
     s.onload = () => resolve();
-    s.onerror = () => reject(new Error('Could not reach Google sign-in. Check your connection.'));
+    s.onerror = () => { gisPromise = null; gisFailedAt = Date.now(); s.remove(); reject(signInError('gis_unavailable')); };
     document.head.appendChild(s);
   });
+  return gisPromise;
 }
 
-export async function signIn() {
+// One token client for the app's lifetime; each sign-in attempt plugs its resolve/reject in.
+let tokenClient = null;
+let pending = null;
+function ensureClient() {
+  if (tokenClient || !(globalThis.google && google.accounts && google.accounts.oauth2)) return tokenClient;
+  tokenClient = google.accounts.oauth2.initTokenClient({
+    client_id: clientId(),
+    scope: SCOPE,
+    prompt: '',
+    callback: (resp) => {
+      const p = pending; pending = null;
+      if (!p) return;
+      if (resp.error) return p.reject(signInError(resp.error, resp.error_description));
+      saveToken(resp.access_token, resp.expires_in);
+      p.resolve(token);
+    },
+    error_callback: (err) => {
+      const p = pending; pending = null;
+      if (!p) return;
+      const type = (err && err.type) || '';
+      if (type === 'popup_failed_to_open') { // blocked: use the full-page sign-in instead
+        try { redirectSignIn(); } catch (e) { return p.reject(e); }
+        return p.reject(signInError('redirecting'));
+      }
+      p.reject(signInError(type, err && err.message));
+    },
+  });
+  return tokenClient;
+}
+
+/** Load GIS and set up the token client ahead of time, so a tap can open the popup at once. */
+export function preload() {
+  if (!clientId()) return Promise.resolve(false);
+  return loadGis().then(() => !!ensureClient(), () => false);
+}
+
+/** Full-page sign-in (OAuth 2.0 token flow). The page leaves and comes back via consumeRedirect(). */
+export function redirectSignIn({ resume = 'gmail-sync' } = {}) {
   const id = clientId();
   if (!id) throw new Error('Add your Google OAuth client ID to config.js first (see SETUP.md).');
-  if (token && Date.now() < tokenExpiry - 60000) return token;
-  await loadGis();
+  const rnd = crypto.getRandomValues(new Uint8Array(16));
+  const state = Array.from(rnd, (b) => b.toString(16).padStart(2, '0')).join('');
+  ss.set(K_STATE, { state, resume, at: Date.now() });
+  const q = new URLSearchParams({
+    client_id: id, redirect_uri: redirectUri(), response_type: 'token', scope: SCOPE,
+    state, include_granted_scopes: 'true',
+  });
+  REDIRECT(`${AUTH_URL}?${q}`);
+}
+let REDIRECT = (url) => location.assign(url);
+
+/**
+ * Call once at startup, before anything else reads location.hash. If the page is coming back
+ * from Google's full-page sign-in it takes the token (or error) out of the fragment and clears it.
+ * Returns null (nothing to do), { ok: true, resume } or { ok: false, error }.
+ */
+export function consumeRedirect() {
+  const h = location.hash.slice(1);
+  if (!/(^|&)(access_token|error)=/.test(h) || !/(^|&)state=/.test(h)) return null;
+  const p = new URLSearchParams(h);
+  history.replaceState(null, '', location.pathname + location.search); // token out of the address bar and history
+  const want = ss.get(K_STATE);
+  ss.del(K_STATE);
+  if (!want || !want.state || p.get('state') !== want.state || Date.now() - want.at > 30 * 60000) {
+    return { ok: false, error: signInError('state_mismatch') };
+  }
+  if (p.get('error')) return { ok: false, error: signInError(p.get('error'), p.get('error_description') || '') };
+  if (!p.get('access_token')) return { ok: false, error: signInError('no_token') };
+  saveToken(p.get('access_token'), p.get('expires_in'));
+  return { ok: true, resume: want.resume || '' };
+}
+
+/**
+ * Sign in. NOT async on purpose: when GIS is preloaded, the popup opens synchronously inside the
+ * tap that called this. Call it before any await or re-render in the click handler.
+ */
+export function signIn() {
+  const id = clientId();
+  if (!id) return Promise.reject(new Error('Add your Google OAuth client ID to config.js first (see SETUP.md).'));
+  if (token && Date.now() < tokenExpiry - 60000) return Promise.resolve(token);
+  const client = ensureClient();
+  if (!client) {
+    // GIS isn't loaded (yet): a popup opened later wouldn't count as the tap, so go full-page.
+    try { redirectSignIn(); } catch (e) { return Promise.reject(e); }
+    return Promise.reject(signInError('redirecting'));
+  }
+  if (pending) pending.reject(signInError('superseded'));
   return new Promise((resolve, reject) => {
-    const client = google.accounts.oauth2.initTokenClient({
-      client_id: id,
-      scope: SCOPE,
-      prompt: '',
-      callback: (resp) => {
-        if (resp.error) return reject(new Error(resp.error_description || resp.error));
-        token = resp.access_token;
-        tokenExpiry = Date.now() + (Number(resp.expires_in) || 3600) * 1000;
-        resolve(token);
-      },
-      error_callback: (err) => reject(new Error(err && err.type === 'popup_closed' ? 'Sign-in was closed.' : 'Sign-in did not finish.')),
-    });
+    pending = { resolve, reject };
     client.requestAccessToken();
   });
 }
 
 export function signOut() {
   if (token && globalThis.google && google.accounts) google.accounts.oauth2.revoke(token, () => {});
-  token = null;
-  tokenExpiry = 0;
+  clearToken();
 }
 
 export const isSignedIn = () => !!token && Date.now() < tokenExpiry;
@@ -81,7 +204,7 @@ async function api(path, { tries = 4 } = {}) {
     } finally {
       clearTimeout(timer);
     }
-    if (r && r.status === 401) { token = null; throw new Error('Google sign-in expired. Connect Gmail again.'); }
+    if (r && r.status === 401) { clearToken(); throw new Error('Google sign-in expired. Connect Gmail again.'); }
     if (r && r.ok) return r.json();
     const retryable = !r || r.status === 429 || r.status >= 500;
     if (!retryable || attempt >= tries) throw new Error(r ? `Gmail returned ${r.status}.` : 'Gmail didn’t answer. Check your connection.');
@@ -91,7 +214,9 @@ async function api(path, { tries = 4 } = {}) {
 }
 
 export const _testing = {
-  setToken(t, ttlSec = 3600) { token = t; tokenExpiry = Date.now() + ttlSec * 1000; },
+  setToken(t, ttlSec = 3600) { saveToken(t, ttlSec); },
+  setRedirect(fn) { REDIRECT = fn; },
+  reset() { tokenClient = null; pending = null; },
   setTimeoutMs(ms) { TIMEOUT_OVERRIDE = ms; },
 };
 let TIMEOUT_OVERRIDE = 0;

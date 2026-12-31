@@ -225,9 +225,18 @@ async function ingestStatements(list) {
 const GMAIL_CURRENT = 'pf-gmail-current'; // which e-mail was being read, kept if the app froze or closed
 
 // ---------- URL fragment intake (iOS Shortcut) ----------
+function signInReturned(back) {
+  if (!back) return;
+  S.view = 'more'; render();
+  if (back.ok && back.resume === 'gmail-sync') gmailSync(); // carry on with the check that started the sign-in
+  else if (!back.ok) toast(back.error.message);
+}
+
 async function handleFragment() {
   const h = location.hash.slice(1);
   if (!h) return;
+  const back = gmail.consumeRedirect(); // Google's full-page sign-in reply, not an SMS
+  if (back) { signInReturned(back); return; }
   // The Shortcut's URL Encode may leave '&', '+' or '=' as they are, so take everything
   // after "sms=" literally instead of splitting it like a query string.
   let text = '';
@@ -274,6 +283,7 @@ function render() {
   app().querySelectorAll('[data-w]').forEach((el) => { el.style.width = `${el.dataset.w}%`; });
   app().querySelectorAll('[data-color]').forEach((el) => { el.style.setProperty('--c', el.dataset.color); });
   app().dataset.view = S.view;
+  if (S.view === 'more') gmail.preload(); // Google sign-in ready before the Check Gmail tap (loads once)
 }
 
 function monthBar() {
@@ -1064,11 +1074,17 @@ function gmailStatus(text) {
 }
 
 async function gmailSync() {
+  if (S.busy) return;
+  // Sign in FIRST, synchronously inside the tap: iOS Safari blocks a popup opened after an await
+  // or a re-render. Resolves at once when a token from this session is still valid.
+  const signing = gmail.signIn();
   S.busy = true; render();
   const btn = (t) => { const b = $('[data-action="gmail-sync"]'); if (b) b.textContent = t; };
   const totals = { added: 0, dupes: 0, bills: 0 };
   const files = [];
   try {
+    btn('Signing in…');
+    await signing;
     const started = Math.floor(Date.now() / 1000);
     btn('Searching…');
     const skip = new Set(S.txns.flatMap((t) => [t.sourceId, ...(t.sourceIds || [])]).filter((x) => x && !/^stmt:/.test(x)));
@@ -1107,6 +1123,7 @@ async function gmailSync() {
     toast(`Read ${r.scanned} e-mails: ${totals.added} new, ${totals.dupes} already here${totals.bills ? `, ${totals.bills} bill${totals.bills > 1 ? 's' : ''}` : ''}${st}${extra ? ` (${extra})` : ''}`);
   } catch (e) {
     try { localStorage.removeItem(GMAIL_CURRENT); } catch {}
+    if (e.code === 'redirecting') { toast(e.message); return; } // the page is leaving for Google's sign-in
     toast(`${e.message || 'Gmail check failed'}${totals.added ? ` (${totals.added} saved before it stopped)` : ''}`);
   } finally {
     S.busy = false; render();
@@ -1376,7 +1393,9 @@ async function boot() {
   document.addEventListener('input', onInput);
   document.addEventListener('change', onChange);
   window.addEventListener('hashchange', handleFragment);
+  const back = gmail.consumeRedirect(); // coming back from Google's full-page sign-in? (before the #sms= intake)
   await load();
+  if (back) S.view = 'more';
   render();
   await handleFragment();
   db.persist();
@@ -1384,6 +1403,7 @@ async function boot() {
     navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(() => {});
   }
   document.documentElement.dataset.ready = '1';
+  signInReturned(back);
 }
 
 boot().catch((e) => {

@@ -70,7 +70,9 @@ w.encrypt("TEST1234", algorithm="RC4-128"); w.write(sys.argv[2])`, plainPdf, loc
 
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });
   const offsite = [];
-  ctx.on('request', (r) => { if (!r.url().startsWith(base)) offsite.push(r.url()); });
+  const GIS = 'https://accounts.google.com/gsi/client'; // sign-in script, allowed on More; kept offline here
+  await ctx.route(GIS, (r) => r.fulfill({ contentType: 'text/javascript', body: '' }));
+  ctx.on('request', (r) => { if (!r.url().startsWith(base) && r.url() !== GIS) offsite.push(r.url()); });
   const page = await ctx.newPage();
   const errors = []; page.on('pageerror', (e) => errors.push(e.message));
   page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') console.log(`  [console] ${m.text().slice(0, 300)}`); });

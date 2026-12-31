@@ -7,7 +7,9 @@ alerts into a ledger, with categories, monthly budgets, bill reminders and a mon
   There's no backend, no account, no analytics and no third-party scripts.
 - **Gmail (main path):** sign in with Google on the phone, and the app reads bank alert e-mails
   and card statements using the read-only Gmail permission. They're parsed on the phone.
-  The sign-in token stays in memory and is never stored.
+  The short-lived sign-in token (about an hour) is kept only in this tab's session storage
+  until it expires, and is sent only to Google. If Safari blocks Google's sign-in window,
+  the app switches to Google's full-page sign-in and comes back to carry on with the check.
 - **Bank statements (past months, any bank):** pick a statement downloaded from your bank
   (PDF, XLS/XLSX or CSV) and it's read on the phone. Headers of HDFC, ICICI, SBI, Axis and
   Kotak statements are recognised; for others you map the columns once. Locked PDFs ask

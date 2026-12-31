@@ -40,6 +40,9 @@ Skip this step if you only want to use SMS. You can come back to it later.
    - Application type: **Web application**.
    - **Authorised JavaScript origins**: add `https://YOUR-NAME.github.io`
      (only that part: no `/pf-mobile`, no slash at the end).
+   - **Authorised redirect URIs**: add `https://YOUR-NAME.github.io/pf-mobile/`
+     (the full app address, with the slash at the end). iPhone Safari sometimes blocks
+     Google's sign-in window; the app then uses a full-page sign-in that returns here.
    - Click **Create** and copy the **Client ID**. It ends in `.apps.googleusercontent.com`.
      You don't need the client secret. Don't paste it anywhere.
 
