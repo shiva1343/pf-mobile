@@ -78,14 +78,16 @@ try {
   await page.reload(); await page.waitForSelector('html[data-ready="1"]');
 
   await step('first thing: balance now, still to pay (overdue marked), left after', async () => {
-    const first = await page.$eval('#view', (v) => v.querySelector('.monthbar').nextElementSibling.dataset.testid);
-    expect(first === 'position', `first block: ${first}`);
+    // auto-debits (EMI, RD, SIP) lead when there are any, then where you stand
+    const order = await page.$eval('#view', (v) => { const a = v.querySelector('.monthbar').nextElementSibling; return [a.dataset.testid, a.nextElementSibling && a.nextElementSibling.dataset.testid]; });
+    expect(order[0] === 'autodebits' && order[1] === 'position', `first blocks: ${order}`);
     const top = await page.textContent('[data-testid="position"]');
     expect(/Balance now/.test(top) && /₹42,000/.test(top), top);
     const d = await page.textContent('[data-testid="dues"]');
     expect(/Still to pay/.test(d) && /Groww/.test(d) && /Post office RD/.test(d) && /Left after these are paid/.test(d), d);
     expect(/overdue/.test(d), `no overdue mark: ${d}`);
-    expect(/After usual daily spending/.test(d), d);
+    const lastDayOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate() === now.getDate();
+    if (!lastDayOfMonth) expect(/After usual daily spending/.test(d), d); // no daily spending left to come on the last day
   });
 
   await step('ledger shows this month and next month, with money in and a Left total', async () => {

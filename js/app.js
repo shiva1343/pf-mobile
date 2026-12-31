@@ -6,6 +6,7 @@ import { toCSV, parseCSV } from './csv.js';
 import * as gmail from './gmail.js';
 import { SAMPLE_SMS } from './samples.js';
 import { buildSummary } from './summary.js';
+import { upcomingAutoDebits, keepBalance, nextIncome, AUTO_WORDS } from './autodebit.js';
 import { readStatement, matchExisting, statementRowId, FIELDS, FIELD_LABELS } from './statement.js';
 import * as gst from './gmailstmt.js';
 import { TOKENS, describeFormat, hintText } from './pwhints.js';
@@ -74,6 +75,7 @@ async function load() {
   S.gmailQuery = await db.getMeta('gmailQuery', gmail.DEFAULT_QUERY);
   if (gmail.OLD_QUERIES.includes(S.gmailQuery)) S.gmailQuery = gmail.DEFAULT_QUERY;
   S.gmailStmts = await db.getMeta('gmailStatements', []);
+  S.auto = { flags: await db.getMeta('autoDebitFlags', {}), accts: await db.getMeta('autoDebitAccounts', {}), incomeDay: await db.getMeta('incomeDay', 0) };
   if ((await db.getMeta('dataVersion', 1)) < 2) await migrate();
   rebuildIndex();
 }
@@ -327,6 +329,7 @@ function viewHome() {
   const recent = S.txns.slice().sort(byDateDesc).slice(0, 5);
 
   return `${monthBar()}
+  ${autoDebitBlock()}
   ${positionBlock(sm)}
 
   ${monthLedger(sm)}
@@ -345,6 +348,83 @@ function viewHome() {
     ${ledger(recent, { grouped: false })}
   </section>
   ${installHint()}`;
+}
+
+// ---------- auto-debits: what the bank takes by itself, and is the money there ----------
+const autoData = () => ({ txns: S.txns, accounts: S.accounts, bills: S.bills, catOf: cat });
+const acctName = (a) => (a ? a.name : '');
+const dayStub = (iso) => {
+  const d = new Date(`${iso}T00:00:00`);
+  return `<time class="ad-stub" datetime="${esc(iso)}"><b>${d.getDate()}</b><span>${esc(d.toLocaleDateString('en-IN', { month: 'short' }))}</span></time>`;
+};
+const inDays = (n) => (n < 0 ? `${-n} day${n === -1 ? '' : 's'} ago, not seen yet` : n === 0 ? 'today' : n === 1 ? 'tomorrow' : `in ${n} days`);
+
+/** Top of Home: the next auto-debits, and whether each account holds enough until the next income. */
+function autoDebitBlock() {
+  const t = today();
+  const up = upcomingAutoDebits(autoData(), t, S.auto);
+  if (!up.length) return '';
+  const income = nextIncome(autoData(), t, S.auto.incomeDay);
+  const kb = keepBalance(autoData(), up, t, income);
+  const row = (d) => `<li><button class="ad-row${d.soon ? ' soon' : ''}${d.late ? ' late' : ''}" data-action="auto-edit" data-key="${esc(d.key)}">
+      ${dayStub(d.dueDate)}
+      <span class="ad-what"><span class="ad-name">${esc(d.name)}</span>
+        <span class="ad-from">${d.account ? `from ${esc(acctName(d.account))}` : '<span class="warn-text">account not set</span>'}</span></span>
+      <span class="ad-amt"><span class="num">−${moneyRound(d.amount)}</span><span class="ad-when">${esc(inDays(d.days))}</span></span>
+    </button></li>`;
+  const first = up.slice(0, 4);
+  const rest = up.slice(4);
+  const untilTxt = income ? `your next income on ${fmtDay(kb.until)}` : `${fmtDay(kb.until)} (30 days; set your payday to be exact)`;
+  const kRow = (r) => {
+    const name = r.account ? esc(acctName(r.account)) : 'No account set';
+    if (!r.account) return `<li class="kb-row unknown"><p class="kb-head">${moneyRound(r.total)} has no account set</p><p class="kb-sub">Tap the item above and choose the account it’s taken from.</p></li>`;
+    if (r.card) return `<li class="kb-row ok"><p class="kb-head">${name}</p><p class="kb-sub">${moneyRound(r.total)} is charged to this card; it comes out of the card bill.</p></li>`;
+    if (!r.known) return `<li class="kb-row unknown"><p class="kb-head">${name}: balance not known</p><p class="kb-sub">${moneyRound(r.total)} goes out before ${esc(fmtDay(kb.until))}. Import a statement, or let a bank SMS or e-mail with the balance come in.</p></li>`;
+    if (r.short > 0) return `<li class="kb-row short" data-testid="kb-short"><p class="kb-head">Add ${moneyRound(r.short)} to ${name} before ${esc(fmtDay(r.payBy))}</p><p class="kb-sub">${moneyRound(r.total)} goes out by auto-debit; balance now ${signed(r.balance)}.</p></li>`;
+    return `<li class="kb-row ok"><p class="kb-head">${name} is covered</p><p class="kb-sub">${moneyRound(r.total)} goes out; balance now ${signed(r.balance)}, ${signed(r.balance - r.total)} left after.</p></li>`;
+  };
+  return `<section class="block autodebits" data-testid="autodebits" aria-labelledby="ad-title">
+    <div class="block-head"><h2 class="block-title" id="ad-title">Next auto-debits</h2><span class="small muted">taken by the bank</span></div>
+    <ul class="ad-list">${first.map(row).join('')}</ul>
+    ${rest.length ? `<details class="ad-more"><summary>${rest.length} more in the next weeks</summary><ul class="ad-list">${rest.map(row).join('')}</ul></details>` : ''}
+    <div class="keep" data-testid="keep-balance">
+      <h3 class="keep-title">Keep in the account until ${esc(untilTxt)}</h3>
+      ${kb.rows.length ? `<ul class="kb-list">${kb.rows.map(kRow).join('')}</ul>` : '<p class="small muted">No auto-debits before then.</p>'}
+      <button class="link small" data-action="income-edit">${income ? (income.detected ? `Payday worked out as the ${ordinal(income.day)}. Change` : `Payday: the ${ordinal(income.day)}. Change`) : 'Set your payday'}</button>
+    </div>
+  </section>`;
+}
+const ordinal = (n) => `${n}${[11, 12, 13].includes(n % 100) ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] || 'th'}`;
+
+/** One regular payment: is it an auto-debit, and which account is it taken from? */
+function autoSheet(key) {
+  const t = today();
+  const m = t.slice(0, 7);
+  const sm = buildSummary({ txns: S.txns, accounts: S.accounts, bills: S.bills, catOf: cat }, m, t);
+  const item = [...sm.regular.items, ...sm.nextRegular].find((i) => i.key === key);
+  const d = upcomingAutoDebits(autoData(), t, S.auto).find((x) => x.key === key);
+  const name = (d || item || {}).name || 'Payment';
+  const on = !!d || S.auto.flags[key] === true;
+  const accountId = d ? d.accountId : S.auto.accts[key] || '';
+  const opts = S.accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === accountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('');
+  openSheet(`<h2 class="sheet-title">${esc(name)}</h2>
+    <form id="auto-form" data-key="${esc(key)}">
+      <label class="check"><input type="checkbox" name="auto" ${on ? 'checked' : ''}> The bank takes this automatically (auto-debit)</label>
+      <label class="field">Taken from<select name="accountId"><option value="">Not set</option>${opts}</select></label>
+      <p class="small muted">Auto-debits show at the top of Home, and Passbook checks the account holds enough for them until your next income. Nothing is sent anywhere.</p>
+      <div class="row-btns"><button class="btn primary" type="submit">Save</button></div>
+    </form>`);
+}
+
+function incomeSheet() {
+  const inc = nextIncome(autoData(), today(), 0);
+  openSheet(`<h2 class="sheet-title">Payday</h2>
+    <form id="income-form">
+      <label class="field">Day of the month your salary or main income comes in
+        <input name="day" inputmode="numeric" pattern="[0-9]*" maxlength="2" value="${S.auto.incomeDay || ''}" placeholder="${inc ? inc.day : '1'}"></label>
+      <p class="small muted">${inc ? `From your entries it looks like the ${ordinal(inc.day)}${inc.amount ? ` (about ${moneyRound(inc.amount)})` : ''}. Leave empty to use that.` : 'No income found in your entries yet.'}</p>
+      <div class="row-btns"><button class="btn primary" type="submit">Save</button></div>
+    </form>`);
 }
 
 /** First thing on Home: balance now, what's still to pay this month, and what's left after. */
@@ -441,10 +521,12 @@ function cardsFold(sm) {
 
 function regularFold(sm) {
   const items = sm.regular.items;
+  const autoKeys = new Set(upcomingAutoDebits(autoData(), today(), S.auto, { horizon: 62 }).map((d) => d.key));
   const rows = items.map((i) => {
     const d = daysUntil(i.dueDate);
     const tag = i.status === 'paid' ? '<span class="tag paid">Paid</span>' : `<span class="tag ${d < 0 ? 'late' : 'due'}">${d < 0 ? 'Overdue' : `Due ${esc(fmtDay(i.dueDate))}`}</span>`;
-    return `<li class="reg-row"><span class="dot" data-color="${esc(cat(i.category).color)}"></span><span class="reg-name">${esc(i.name)}${i.source === 'auto' ? '<span class="ml-sub">repeats monthly</span>' : ''}</span>${tag}<span class="num">${money(i.amount)}</span></li>`;
+    const isAuto = autoKeys.has(i.key);
+    return `<li class="reg-row"><span class="dot" data-color="${esc(cat(i.category).color)}"></span><span class="reg-name">${esc(i.name)}${i.source === 'auto' ? '<span class="ml-sub">repeats monthly</span>' : ''}<button class="chip${isAuto ? ' on' : ''}" data-action="auto-edit" data-key="${esc(i.key)}" aria-pressed="${isAuto}">${isAuto ? 'Auto-debit' : 'Mark as auto-debit'}</button></span>${tag}<span class="num">${money(i.amount)}</span></li>`;
   }).join('');
   // Header: what's still to pay leads; what's already gone out sits under it.
   const sum = !items.length ? moneyRound(0) : sm.regular.due
@@ -713,12 +795,15 @@ function editSheet(id) {
 
 function billSheet(id) {
   const b = S.bills.find((x) => x.id === id) || { id: '', name: '', amount: '', dueDate: today(), repeat: 'monthly', category: 'bills' };
+  const autoOn = b.id ? upcomingAutoDebits(autoData(), today(), S.auto, { horizon: 400 }).some((d) => d.key === `bill:${b.id}`) : false;
   openSheet(`<h2 class="sheet-title">${b.id ? 'Edit bill' : 'New bill'}</h2>
     <form id="bill-form" data-id="${esc(b.id)}">
       <label class="field">Name<input name="name" required value="${esc(b.name)}" placeholder="Rent, phone, SIP…"></label>
       <label class="field">Amount (₹)<input name="amount" inputmode="decimal" required value="${b.amount}"></label>
       <label class="field">Next due date<input name="dueDate" type="date" required value="${esc(b.dueDate)}"></label>
       <label class="field">Repeats<select name="repeat">${[['monthly', 'Every month'], ['yearly', 'Every year'], ['once', 'One time']].map(([v, l]) => `<option value="${v}" ${b.repeat === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+      <label class="check"><input type="checkbox" name="autoDebit" ${autoOn ? 'checked' : ''} ${b.id ? 'data-touched="1"' : ''}> The bank takes this automatically (auto-debit)</label>
+      <label class="field">Taken from<select name="accountId"><option value="">Not set</option>${S.accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === b.accountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
       <div class="row-btns"><button class="btn primary" type="submit">Save</button>
       ${b.id ? `<button class="btn danger" type="button" data-action="bill-del" data-id="${esc(b.id)}">Delete</button>` : ''}</div>
     </form>`);
@@ -1190,6 +1275,8 @@ const actions = {
   },
   'bill-new': () => billSheet(''),
   'bill-edit': (el) => billSheet(el.dataset.id),
+  'auto-edit': (el) => autoSheet(el.dataset.key),
+  'income-edit': () => incomeSheet(),
   'bill-paid': (el) => markBillPaid(el.dataset.id),
   'bill-del': async (el) => {
     S.bills = S.bills.filter((b) => b.id !== el.dataset.id);
@@ -1334,9 +1421,24 @@ async function onSubmit(e) {
   } else if (f.id === 'bill-form') {
     const amount = Math.abs(parseFloat(String(v.amount).replace(/,/g, '')));
     const b = S.bills.find((x) => x.id === f.dataset.id) || { id: uid(), category: 'bills' };
-    Object.assign(b, { name: v.name.trim(), amount, dueDate: v.dueDate, repeat: v.repeat, paid: false });
+    Object.assign(b, { name: v.name.trim(), amount, dueDate: v.dueDate, repeat: v.repeat, paid: false, autoDebit: !!v.autoDebit, accountId: v.accountId || null });
+    if (S.auto.flags[`bill:${b.id}`] !== undefined) { const fl = { ...S.auto.flags }; delete fl[`bill:${b.id}`]; S.auto.flags = fl; await db.setMeta('autoDebitFlags', fl); }
     if (!S.bills.includes(b)) S.bills.push(b);
     await db.put('bills', b); closeSheet(); toast('Bill saved'); render();
+  } else if (f.id === 'auto-form') {
+    const key = f.dataset.key;
+    S.auto.flags = { ...S.auto.flags, [key]: !!v.auto };
+    const accts = { ...S.auto.accts };
+    if (v.accountId) accts[key] = v.accountId; else delete accts[key];
+    S.auto.accts = accts;
+    await db.setMeta('autoDebitFlags', S.auto.flags);
+    await db.setMeta('autoDebitAccounts', S.auto.accts);
+    closeSheet(); toast(v.auto ? 'Marked as auto-debit' : 'Not an auto-debit'); render();
+  } else if (f.id === 'income-form') {
+    const day = parseInt(String(v.day).replace(/\D/g, ''), 10);
+    S.auto.incomeDay = day >= 1 && day <= 31 ? day : 0;
+    await db.setMeta('incomeDay', S.auto.incomeDay);
+    closeSheet(); toast(S.auto.incomeDay ? `Payday set to the ${ordinal(S.auto.incomeDay)}` : 'Payday worked out from your entries'); render();
   } else if (f.id === 'acct-form') {
     const a = acct(f.dataset.id);
     Object.assign(a, { name: v.name.trim(), type: v.type });
@@ -1346,6 +1448,12 @@ async function onSubmit(e) {
 
 let qTimer;
 function onInput(e) {
+  // new bill: tick "auto-debit" for EMI / SIP / premium style names until the user decides
+  if (e.target.name === 'name' && e.target.form && e.target.form.id === 'bill-form') {
+    const box = e.target.form.querySelector('[name="autoDebit"]');
+    if (box && !box.dataset.touched) box.checked = AUTO_WORDS.test(e.target.value);
+  }
+  if (e.target.name === 'autoDebit') e.target.dataset.touched = '1';
   if (e.target.name === 'card' && /\D/.test(e.target.value)) e.target.value = e.target.value.replace(/\D/g, '').slice(0, 4);
   if (e.target.id === 'q') {
     clearTimeout(qTimer);

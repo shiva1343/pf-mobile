@@ -24,6 +24,11 @@ alerts into a ledger, with categories, monthly budgets, bill reminders and a mon
 - **Balance now:** per account, the newest known balance (a statement's closing balance, or a
   later "Avl bal" in an SMS or e-mail) plus every transaction after it. Accounts are matched on
   bank + last 4 digits, and the same payment from a statement, Gmail and SMS counts once.
+- **Auto-debits:** EMIs, SIPs, RDs, insurance premiums and loan repayments the bank takes by
+  itself are spotted from their wording (or marked by hand on any regular payment or bill).
+  The top of Home lists the next ones with date, amount and account, marked when due within
+  5 days, and checks each account holds enough until the next income (payday worked out from
+  your entries, or set by you): "Add ₹X to <account> before <date>". On screen only, no notifications.
 - **Bank SMS, for banks that don't email:** one ready-made, signed iOS Shortcut
   (`shortcuts/Passbook-SMS.shortcut`), run by a single Message automation. It passes on
   any SMS that mentions an amount; Passbook's parser keeps only real transactions. The text
